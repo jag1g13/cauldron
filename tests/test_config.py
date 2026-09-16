@@ -715,3 +715,38 @@ def test_load_config_warns_on_backend_type_override(tmp_path, monkeypatch):
     warnings = []
     config.load_config(project_dir, warn=warnings.append)
     assert any("backend type" in w and "overrides global" in w for w in warnings)
+
+
+def test_flex_mounts_defaults_to_false():
+    assert config.flex_mounts({}) is False
+    assert config.flex_mounts({"container": {}}) is False
+
+
+def test_flex_mounts_returns_configured_value():
+    assert config.flex_mounts({"container": {"flex_mounts": True}}) is True
+
+
+def test_load_config_merges_flex_mounts(tmp_path, monkeypatch):
+    global_file = tmp_path / "home" / "cauldron.toml"
+    global_file.parent.mkdir()
+    global_file.write_text("[container]\nflex_mounts = false\n")
+
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "cauldron.toml").write_text("[container]\nflex_mounts = true\n")
+
+    monkeypatch.setattr(config, "CONFIG_GLOBAL_PATH", global_file)
+    monkeypatch.setattr(config, "CONFIG_PROJECT_PATH", "cauldron.toml")
+    loaded = config.load_config(project_dir)
+    assert config.flex_mounts(loaded) is True
+
+
+def test_load_config_rejects_non_boolean_flex_mounts(tmp_path, monkeypatch):
+    global_file = tmp_path / "home" / "cauldron.toml"
+    global_file.parent.mkdir()
+    global_file.write_text('[container]\nflex_mounts = "yes"\n')
+
+    monkeypatch.setattr(config, "CONFIG_GLOBAL_PATH", global_file)
+    monkeypatch.setattr(config, "CONFIG_PROJECT_PATH", "cauldron.toml")
+    with pytest.raises(ValueError, match="flex_mounts must be a boolean"):
+        config.load_config(tmp_path)

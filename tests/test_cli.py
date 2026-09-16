@@ -1429,3 +1429,141 @@ def test_init_keeps_existing_files():
             == '[env]\nFOO = "bar"\n'
         )
         assert pathlib.Path(".cauldron/post_build.sh").read_text() == "custom\n"
+
+
+def _write_flex_project(tmp_path):
+    cauldron_dir = tmp_path / ".cauldron"
+    cauldron_dir.mkdir(parents=True, exist_ok=True)
+    (cauldron_dir / "cauldron.toml").write_text("[container]\nflex_mounts = true\n")
+
+
+def test_mount_requires_flex_mounts_enabled(tmp_path):
+    (tmp_path / "src").mkdir()
+    with patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path):
+        with patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"):
+            result = CliRunner().invoke(cli, ["mount", str(tmp_path / "src")])
+    assert result.exit_code != 0
+    assert "not enabled" in result.output
+
+
+def test_mount_adds_flex_mount(tmp_path):
+    _write_flex_project(tmp_path)
+    entry = {"name": "src", "source": str(tmp_path / "src"), "read_only": False}
+    with patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path):
+        with patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"):
+            with patch("cauldron.flexmounts.is_supported", return_value=True):
+                with patch("cauldron.flexmounts.add_mount", return_value=entry) as m:
+                    result = CliRunner().invoke(cli, ["mount", str(tmp_path / "src")])
+    assert result.exit_code == 0, result.output
+    assert "Mounted" in result.output
+    m.assert_called_once()
+
+
+def test_umount_removes_flex_mount(tmp_path):
+    entry = {"name": "src", "source": "/host/src", "read_only": True}
+    with patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path):
+        with patch("cauldron.flexmounts.remove_mount", return_value=entry) as m:
+            result = CliRunner().invoke(cli, ["umount", "src", "--read-only"])
+    assert result.exit_code == 0, result.output
+    assert "Unmounted src (ro)" in result.output
+    assert m.call_args.kwargs["read_only"] is True
+
+
+def test_mounts_lists_entries(tmp_path):
+    entries = [
+        {"name": "src", "source": "/host/src", "read_only": False, "active": True}
+    ]
+    with patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path):
+        with patch("cauldron.flexmounts.list_mounts", return_value=entries):
+            result = CliRunner().invoke(cli, ["mounts"])
+    assert result.exit_code == 0, result.output
+    assert "src" in result.output
+    assert "active" in result.output
+
+
+def test_mounts_empty(tmp_path):
+    with patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path):
+        with patch("cauldron.flexmounts.list_mounts", return_value=[]):
+            result = CliRunner().invoke(cli, ["mounts"])
+    assert result.exit_code == 0
+    assert "No flex mounts" in result.output
+
+
+@patch("cauldron.podman.container_exists", return_value=False)
+@patch("cauldron.podman.image_exists", return_value=True)
+@patch(
+    "cauldron.podman.run_container",
+    return_value=subprocess.CompletedProcess(args=[], returncode=0),
+)
+@patch("cauldron.podman.container_running", return_value=True)
+def test_up_adds_flex_mounts_when_enabled(
+    mock_running, mock_run, mock_image, mock_exists, tmp_path
+):
+    _write_flex_project(tmp_path)
+    with patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path):
+        with patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"):
+            with patch("cauldron.flexmounts.ensure_layout"):
+                with patch("cauldron.flexmounts.reapply"):
+                    with patch("cauldron.flexmounts.is_supported", return_value=True):
+                        result = CliRunner().invoke(cli, ["up"])
+    assert result.exit_code == 0, result.output
+    mounts = mock_run.call_args.kwargs["mounts"]
+    options = [m["options"] for m in mounts if m["options"].endswith("slave")]
+    assert "rw,slave" in options
+    assert "ro,slave" in options
+
+
+@patch("cauldron.podman.container_exists", return_value=False)
+@patch("cauldron.podman.image_exists", return_value=True)
+@patch(
+    "cauldron.podman.run_container",
+    return_value=subprocess.CompletedProcess(args=[], returncode=0),
+)
+@patch("cauldron.podman.container_running", return_value=True)
+def test_up_skips_flex_mounts_when_unsupported(
+    mock_running, mock_run, mock_image, mock_exists, tmp_path
+):
+    _write_flex_project(tmp_path)
+    with patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path):
+        with patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"):
+            with patch("cauldron.flexmounts.is_supported", return_value=False):
+                result = CliRunner().invoke(cli, ["up"])
+    assert result.exit_code == 0, result.output
+    assert "only supported on Linux" in result.output
+    mounts = mock_run.call_args.kwargs["mounts"]
+    assert all(not m["options"].endswith("slave") for m in mounts)
+
+
+@patch("cauldron.podman.container_exists", return_value=True)
+@patch("cauldron.podman.container_running", return_value=False)
+@patch("cauldron.podman.remove_container", return_value=True)
+def test_rm_cleans_flex_mounts(mock_remove, mock_running, mock_exists, tmp_path):
+    with patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path):
+        with patch("cauldron.flexmounts.cleanup") as mock_cleanup:
+            result = CliRunner().invoke(cli, ["rm"])
+    assert result.exit_code == 0, result.output
+    mock_cleanup.assert_called_once()
+
+
+@patch("cauldron.podman.container_exists", return_value=False)
+@patch("cauldron.podman.image_exists", return_value=True)
+@patch(
+    "cauldron.podman.run_container",
+    return_value=subprocess.CompletedProcess(args=[], returncode=0),
+)
+@patch("cauldron.podman.container_running", return_value=True)
+def test_up_warns_when_host_mount_private(
+    mock_running, mock_run, mock_image, mock_exists, tmp_path
+):
+    _write_flex_project(tmp_path)
+    with patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path):
+        with patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"):
+            with patch("cauldron.flexmounts.ensure_layout"):
+                with patch("cauldron.flexmounts.reapply"):
+                    with patch("cauldron.flexmounts.is_supported", return_value=True):
+                        with patch(
+                            "cauldron.flexmounts.propagation", return_value="private"
+                        ):
+                            result = CliRunner().invoke(cli, ["up"])
+    assert result.exit_code == 0, result.output
+    assert "private" in result.output

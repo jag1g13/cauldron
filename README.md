@@ -9,6 +9,7 @@ Cauldron is a developer-friendly command-line tool for creating containerised de
 - Custom Dockerfiles layered on top of the configured base image via the `CAULDRON_BASE` build argument.
 - Environment variable customisation via `~/.config/cauldron/cauldron.toml` or `.cauldron/cauldron.toml`.
 - Additional mounts, port forwards, and known-hosts entries declared in the config file.
+- Optional flex mounts for adding host directories to a running container without recreating it (Linux only).
 - Commands for checking dependencies, initialising projects, starting/restarting, stopping, removing, listing, executing into, and opening VSCode via Remote-SSH in containers.
 
 ## Quick start
@@ -166,6 +167,25 @@ mounts = [
 ```
 
 Project mounts override global mounts when they share the same `target`. If SELinux is enabled on the host and a mount does not include the `z` or `Z` option, Cauldron warns you so you can add it.
+
+### Flex mounts
+
+Flex mounts let a running container see new host directories without being recreated. Enable them with a toggle:
+
+```toml
+[container]
+flex_mounts = true
+```
+
+Cauldron creates a read/write and a read-only root on the host and bind-mounts them into the container at `/home/cauldron/mounts/rw` and `/home/cauldron/mounts/ro` using slave mount propagation (Linux only). Add a directory live with:
+
+```bash
+cauldron mount ~/projects/my-tool
+```
+
+It then appears at `/home/cauldron/mounts/rw/my-tool`. Use `--read-only` to place it under `ro/`. Remove it with `cauldron umount my-tool`, and list recorded mounts with `cauldron mounts`. Recorded mounts are re-applied on `cauldron up`, and cleaned up on `cauldron rm`.
+
+The host layout lives under `~/.local/share/cauldron/flex-mounts/<container>/` (or `$XDG_DATA_HOME/cauldron/flex-mounts/<container>/`). Adding a mount requires host permission to create a bind mount, so Cauldron invokes `sudo` unless it is already running as root. Mount propagation also requires the host mount containing the flex root to be shared; most systemd hosts already are.
 
 ### Ports
 

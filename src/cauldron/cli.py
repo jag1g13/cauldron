@@ -4,7 +4,16 @@ import sys
 
 import click
 
-from cauldron import backend, config, devcontainers, podman_remote, project, ssh, vscode
+from cauldron import (
+    backend,
+    config,
+    devcontainers,
+    flexmounts,
+    podman_remote,
+    project,
+    ssh,
+    vscode,
+)
 
 
 def _read_data_file(name):
@@ -286,6 +295,44 @@ def _recover_template_base(result, base_image, project_dir):
     return None
 
 
+def _setup_flex_mounts(container, cfg):
+    """Prepare flex mounts for a container if configured.
+
+    Returns True when flex mounts are enabled and supported, so the caller can
+    add the flex roots to the container. Recorded mounts are re-applied
+    best-effort; failures warn rather than aborting.
+    """
+    if not config.flex_mounts(cfg):
+        return False
+    if config.backend_type(cfg) != "podman":
+        click.echo(
+            "Flex mounts are not supported by this backend; ignoring flex_mounts.",
+            err=True,
+        )
+        return False
+    if not flexmounts.is_supported():
+        click.echo(
+            "Flex mounts are only supported on Linux; ignoring flex_mounts.",
+            err=True,
+        )
+        return False
+
+    flexmounts.ensure_layout(container)
+    prop = flexmounts.propagation(flexmounts.flex_root(container))
+    if prop == "private":
+        click.echo(
+            "Warning: the host mount containing the flex directory is private, "
+            "so mounts may not propagate into the container. Make it shared on "
+            "the host (for example: sudo mount --make-shared /).",
+            err=True,
+        )
+    flexmounts.reapply(
+        container,
+        warn=lambda message: click.echo(f"Warning: {message}", err=True),
+    )
+    return True
+
+
 def _start_project_container(container, build=False, no_build=False, restart=False):
     """Ensure the project's container exists and is running.
 
@@ -312,6 +359,8 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
     podman_socket = config.container_podman_socket(cfg)
     build_network = config.container_build_network(cfg)
     has_entrypoint = "entrypoint" in scripts
+
+    flex_enabled = _setup_flex_mounts(container, cfg)
 
     if backend.active().container_exists(container):
         if restart:
@@ -461,6 +510,8 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
             mounts = config.container_mounts(cfg)
     else:
         mounts = config.container_mounts(cfg)
+    if flex_enabled:
+        mounts = flexmounts.container_mounts(container) + mounts
     # The env is always the requested project's own config. When nested, its
     # host-resource values (e.g. $SSH_AUTH_SOCK) already resolve to the real
     # host paths inherited from the parent, and the target image's defaults
@@ -561,7 +612,90 @@ def rm(name, force):
     if not backend.active().remove_container(container, force=force):
         raise click.ClickException(f"Failed to remove container {container}.")
 
+    flexmounts.cleanup(container)
+
     click.echo(f"Container {container} removed.")
+
+
+@cli.command()
+@click.argument("source")
+@click.option("--read-only", is_flag=True, help="Mount under the read-only flex root.")
+@click.option("--name", help="Container name (default: cauldron-<project-dir-name>).")
+def mount(source, read_only, name):
+    """Bind mount a host directory into a container's live flex root."""
+    container = project.container_name(override=name)
+    cfg = config.load_config(project.project_dir())
+    if not config.flex_mounts(cfg):
+        raise click.ClickException(
+            "Flex mounts are not enabled; set [container] flex_mounts = true."
+        )
+    if not flexmounts.is_supported():
+        raise click.ClickException("Flex mounts are only supported on Linux.")
+
+    try:
+        entry = flexmounts.add_mount(container, source, read_only=read_only)
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    target = flexmounts.CONTAINER_RO if read_only else flexmounts.CONTAINER_RW
+    click.echo(f"Mounted {entry['source']} at {target}/{entry['name']}.")
+
+
+@cli.command()
+@click.argument("mount_name")
+@click.option(
+    "--read-only",
+    "read_only",
+    flag_value=True,
+    default=None,
+    help="Only look in the read-only flex root.",
+)
+@click.option(
+    "--rw",
+    "read_only",
+    flag_value=False,
+    help="Only look in the read-write flex root.",
+)
+@click.option("--name", help="Container name (default: cauldron-<project-dir-name>).")
+def umount(mount_name, read_only, name):
+    """Unmount a flex mount from a container."""
+    container = project.container_name(override=name)
+    if not flexmounts.is_supported():
+        raise click.ClickException("Flex mounts are only supported on Linux.")
+    try:
+        entry = flexmounts.remove_mount(container, mount_name, read_only=read_only)
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    mode = "ro" if entry["read_only"] else "rw"
+    click.echo(f"Unmounted {entry['name']} ({mode}) from {container}.")
+
+
+@cli.command()
+@click.option("--name", help="Container name (default: cauldron-<project-dir-name>).")
+def mounts(name):
+    """List a container's flex mounts."""
+    container = project.container_name(override=name)
+    try:
+        entries = flexmounts.list_mounts(container)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if not entries:
+        click.echo("No flex mounts.")
+        return
+
+    name_width = max(len(e["name"]) for e in entries)
+    source_width = max(len(e["source"]) for e in entries)
+    for entry in entries:
+        mode = "ro" if entry["read_only"] else "rw"
+        status = "active" if entry["active"] else "inactive"
+        click.echo(
+            f"{entry['name']:<{name_width}}  "
+            f"{mode:<2}  "
+            f"{status:<8}  "
+            f"{entry['source']:<{source_width}}"
+        )
 
 
 @cli.command()

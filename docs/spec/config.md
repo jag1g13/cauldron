@@ -158,6 +158,19 @@ When SELinux is installed and enabled on the host, Cauldron warns if a mount's o
 
 Under the smolvm backend, mounts are classified by their source path, because smolvm's virtiofs share only accepts directories: Unix sockets (e.g. `$SSH_AUTH_SOCK`) are passed with `--mount-socket` (there is no read-only form, so `ro` is ignored), directories are shared with `-v` (honouring `ro`), and anything else (plain files, missing paths) is skipped with a warning.
 
+#### `flex_mounts`
+
+Enable dynamic flex mounts for the container. Defaults to `false`. This is a boolean and is merged like other `[container]` keys.
+
+```toml
+[container]
+flex_mounts = true
+```
+
+When enabled, Cauldron creates `~/.local/share/cauldron/flex-mounts/<container>/rw` and `.../ro` (or under `$XDG_DATA_HOME` when set) and bind mounts them into the container at `/home/cauldron/mounts/rw` and `/home/cauldron/mounts/ro` with slave mount propagation (`rw,slave` / `ro,slave`). Host directories added under those roots appear live in a running container; see the [CLI reference](cli.md#mount) for `cauldron mount`, `cauldron umount`, and `cauldron mounts`.
+
+Flex mounts are Linux only. On other platforms the toggle is accepted but ignored with a warning. A malformed manifest is reported as an error when flex mounts are used.
+
 #### `ports`
 
 Publish container ports to the host.
@@ -324,6 +337,7 @@ With the project config above, the effective configuration is:
 - A port must be a string. Non-string port entries raise an error when the config is loaded.
 - A device must be a string. Non-string device entries raise an error when the config is loaded.
 - A known-hosts entry must be a string in `hostname:ip` format. Entries without a colon raise an error when the config is loaded.
+- `flex_mounts` must be a boolean.
 - Overlapping mount targets, host ports, device paths, or known-hosts hostnames are allowed but produce a warning; the last defined value wins.
 - Invalid TOML continues to raise the same TOML parsing error as before.
 

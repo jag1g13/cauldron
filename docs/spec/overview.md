@@ -114,6 +114,10 @@ mounts = [
 
 Global and project mounts are merged by `target`. A project mount with the same target as a global mount replaces the global one, and a warning is emitted. If SELinux is enabled on the host, Cauldron warns when a mount's options do not include the `z` or `Z` relabel option.
 
+### Flex mounts
+
+With `[container] flex_mounts = true`, Cauldron bind mounts a per-container directory into the container using slave mount propagation, so host bind mounts added under it appear live without recreating the container. Cauldron manages the host layout under `~/.local/share/cauldron/flex-mounts/<container>/`, records entries in a `mounts.toml` manifest, and exposes `cauldron mount`, `cauldron umount`, and `cauldron mounts`. Because it relies on Linux mount propagation and a privileged host bind mount, the feature is Linux only and uses `sudo` when adding mounts. See [FEAT02](features/FEAT02-flex-mounts.md) for the full design.
+
 ### Ports
 
 The `[container]` table can publish container ports to the host.

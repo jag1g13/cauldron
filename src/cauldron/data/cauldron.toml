@@ -21,6 +21,8 @@
 # network = "host"  # runtime --network for the project container (ports are discarded in host mode)
 # podman_socket = true  # use the host's Podman service (shares images and build cache)
 
+# flex_mounts = true  # Linux only; mount new host directories live
+
 # mounts = [
 #   {source = "$HOME/.gitconfig", target = "/home/cauldron/.gitconfig", options = "ro,Z"},
 #   {source = "$SSH_AUTH_SOCK", target = "$SSH_AUTH_SOCK", options = "ro"},

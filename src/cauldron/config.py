@@ -278,6 +278,11 @@ def load_config(project_dir=None, warn=None):
             warn,
         )
 
+    if "flex_mounts" in global_container and not isinstance(
+        global_container["flex_mounts"], bool
+    ):
+        raise ValueError("flex_mounts must be a boolean")
+
     if global_container:
         config["container"] = global_container
 
@@ -441,6 +446,11 @@ def container_podman_socket(config):
     image and build cache directly.
     """
     return config.get("container", {}).get("podman_socket", False)
+
+
+def flex_mounts(config):
+    """Return True if dynamic flex mounts are enabled for the container."""
+    return bool(config.get("container", {}).get("flex_mounts", False))
 
 
 def container_scripts(config):

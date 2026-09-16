@@ -20,6 +20,9 @@ Options that apply to individual commands (for example `--name`) are listed unde
 | [`up`](#up) | Start or restart the project's container, building the image if needed. |
 | [`stop`](#stop) | Stop the project's container. |
 | [`rm`](#rm) | Remove the project's container. |
+| [`mount`](#mount) | Bind mount a host directory into a container's live flex root. |
+| [`umount`](#umount) | Unmount a flex mount from a container. |
+| [`mounts`](#mounts) | List a container's flex mounts. |
 | [`ps`](#ps) | List Cauldron-managed containers. |
 | [`exec`](#exec) | Open a shell or run a command in the project's container, starting it if needed. |
 | [`code`](#code) | Open the project directory in VSCode via Remote-SSH, starting the container if needed. |
@@ -124,7 +127,58 @@ Removes the container for the current project directory.
 | `--name NAME` | Remove `NAME` instead of the default project container. |
 | `--force` | Stop the container if it is running, then remove it. |
 
-By default, `rm` only removes a stopped container.
+By default, `rm` only removes a stopped container. When flex mounts are enabled, removing a container also unmounts its active flex mounts and removes its flex directory.
+
+## `mount`
+
+```text
+cauldron mount SOURCE [OPTIONS]
+```
+
+Bind mounts a host directory into a container's live flex root so it appears inside a running container without recreating it. Requires `[container] flex_mounts = true` and a Linux host.
+
+### Options
+
+| Option | Description |
+|---|---|
+| `--read-only` | Place the mount under the read-only flex root (`/home/cauldron/mounts/ro`) instead of the read/write root. |
+| `--name NAME` | Use `NAME` instead of the default project container. |
+
+### Behaviour
+
+- `SOURCE` must be an existing directory.
+- The mount name is the source directory's basename and must be unique within the chosen root.
+- Cauldron creates the destination under `~/.local/share/cauldron/flex-mounts/<container>/rw|ro`, performs a host `mount --bind`, and records the entry in the container's `mounts.toml`.
+- Because a host bind mount is required, Cauldron invokes `sudo` unless it is already running as root.
+
+## `umount`
+
+```text
+cauldron umount NAME [OPTIONS]
+```
+
+Unmounts a flex mount by name, removes its destination directory, and removes it from the manifest.
+
+### Options
+
+| Option | Description |
+|---|---|
+| `--read-only` / `--rw` | Restrict the lookup to the read-only or read/write root. If neither is given, both roots are checked. |
+| `--name NAME` | Use `NAME` instead of the default project container. |
+
+## `mounts`
+
+```text
+cauldron mounts [OPTIONS]
+```
+
+Lists a container's recorded flex mounts with their name, mode (`rw`/`ro`), whether the host-side bind mount is currently active, and the host source path.
+
+### Options
+
+| Option | Description |
+|---|---|
+| `--name NAME` | Use `NAME` instead of the default project container. |
 
 ## `ps`
 
@@ -227,6 +281,13 @@ cauldron exec --interactive --no-tty opencode acp
 
 # Open the project in VSCode
 cauldron code
+
+# Add a host directory to a running container (requires flex_mounts = true)
+cauldron mount ~/projects/my-tool
+
+# List and remove flex mounts
+cauldron mounts
+cauldron umount my-tool
 
 # Stop and remove the container
 cauldron stop
