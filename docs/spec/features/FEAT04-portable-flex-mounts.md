@@ -314,10 +314,11 @@ Design points:
   errors under `/home/cauldron/mounts` and the documented remedy is
   `cauldron up`. Reconnect-behaviour and hang symptoms are recorded by S4.
 - **The protocol is pluggable and must not leak.** The candidate is 9P with an
-  off-the-shelf FUSE client (`fuse9p` or similar), but the host-side server
-  is currently **unidentified** — S3 must name a maintained implementation
-  (Python library or vendored binary) or recommend a custom minimal protocol
-  instead. No shared code may depend on the choice.
+  off-the-shelf FUSE client. S3 identified the pair (see
+  `spike/flex-fuse/RESULTS-s3-protocol-components.md`): host-side server
+  `hugelgupf/p9` (vendored binary, 9P2000.L) and in-guest client
+  `lun-4/homura guest/9pfuse` (vendored), with live interop proven; no
+  custom protocol is needed. No shared code may depend on the choice.
 - **Image requirements are explicit, verified, not silent.** Targets used
   with the FUSE transport need `fusermount3` and the chosen client in the
   image; `cauldron check` verifies them (and `/dev/fuse`) and fails with the
@@ -395,8 +396,9 @@ conventions; the actionable breakdown lives in
 
 ## Open questions
 
-- Which host-side server and FUSE client (S3) — the part 2 gate; a custom
-  minimal protocol remains the fallback if no maintained 9P pair exists.
+- ~~Which host-side server and FUSE client (S3)~~ — resolved by S3:
+  `hugelgupf/p9` server + `homura guest/9pfuse` client, 9P2000.L, vendored
+  (see `spike/flex-fuse/`).
 - Whether smolvm's `--mount-socket` re-resolves a recreated host socket, and
   what a guest observes when the agent dies (S4).
 - macOS / Podman Machine: can a host socket be passed into the guest at all

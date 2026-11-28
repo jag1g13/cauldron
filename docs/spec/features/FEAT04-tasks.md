@@ -93,16 +93,19 @@ start implementation tasks before the gates.
 
 ### Spikes
 
-- [ ] **S3 — protocol component identification** (the part 2 gate,
-  `spike/flex-fuse/`):
-  - [ ] name a maintained host-side 9P server usable from this codebase
+- [x] **S3 — protocol component identification** (the part 2 gate,
+  `spike/flex-fuse/`) — decided in `RESULTS-s3-protocol-components.md`:
+  server `hugelgupf/p9` (`p9ufs`, vendored binary), client
+  `lun-4/homura guest/9pfuse` (vendored, patched `DirectMount`), 9P2000.L
+  both ends; kernel v9fs ruled out in smolvm guests.
+  - [x] name a maintained host-side 9P server usable from this codebase
     (Python library or vendored binary) — or find none, and record the
     decision to write a custom minimal protocol (sshfs-style) instead;
-  - [ ] name the FUSE client (`fuse9p` / `9pfuse` / other) and its
+  - [x] name the FUSE client (`fuse9p` / `9pfuse` / other) and its
     maintenance status;
-  - [ ] record the client's transport options: direct unix-socket connect vs
-    loopback-TCP bridging;
-  - [ ] 9P flavour (`9P2000` vs `9P2000.u`) and message-size implications.
+  - [x] record the client's transport options: direct unix-socket connect vs
+     loopback-TCP bridging;
+  - [x] 9P flavour (`9P2000` vs `9P2000.u`) and message-size implications.
   Deliverable: decision record naming server + client, or the custom
   protocol decision.
 - [ ] **S4 — control-channel semantics** (`spike/flex-fuse/`):
