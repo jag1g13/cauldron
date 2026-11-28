@@ -10,7 +10,7 @@ native hot-mount needs it and its spikes pass.
 - [ ] Reconcile FEAT numbering: this file and `FEAT04-nix.md` (branch
   `feat/nix-install`) both claim FEAT04; renumber one before either merges
   into `main`.
-- [ ] Rebase the flex-mounts pilot from `feat/dynamic-mounts` onto current
+- [x] Rebase the flex-mounts pilot from `feat/dynamic-mounts` onto current
   `main` (`flexmounts.py`, CLI commands, config parsing, tests). The branch is
   forked from pre-smolvm `main` (Sept 15) — expect drift against
   `backend.py`/`smolvm.py`/`podman_remote.py`. The pilot's
@@ -23,21 +23,23 @@ native hot-mount needs it and its spikes pass.
 
 ### Spikes (implementation gates)
 
-- [ ] **S1 — record `smolvm machine mount`** (into the existing
+- [x] **S1 — record `smolvm machine mount`** (into the existing
   `spike/smolvm-backend/`):
-  - [ ] capture the `machine mount` subcommand help (missing from
+  - [x] capture the `machine mount` subcommand help (missing from
     `spike/smolvm-backend/smolvm-help.txt`);
-  - [ ] probe add/remove/ls against a live machine: exact CLI syntax;
-  - [ ] read-only support for runtime (`machine mount`) adds — the `:ro`
+  - [x] probe add/remove/ls against a live machine: exact CLI syntax;
+  - [x] read-only support for runtime (`machine mount`) adds — the `:ro`
     form must exist or the plan for `read_only` entries on smolvm changes;
-  - [ ] behaviour with the machine stopped (refuse? exit code?);
-  - [ ] persistence across machine stop/start (claimed: dropped at stop);
-  - [ ] auto-creation of guest parents under `/home/cauldron/mounts/<mode>/`;
-  - [ ] name-conflict / existing-target handling;
-  - [ ] `ls` output shape (feeds `flex_mount_list`).
+  - [x] behaviour with the machine stopped (refuse? exit code?);
+  - [x] persistence across machine stop/start (claimed: dropped at stop);
+  - [x] auto-creation of guest parents under `/home/cauldron/mounts/<mode>/`;
+  - [x] name-conflict / existing-target handling;
+  - [x] `ls` output shape (feeds `flex_mount_list`).
   Deliverable: `RESULTS-machine-mount.md` + captured help text.
 - [ ] **S2 — live podman pilot revalidation** (`spike/podman-flex-mounts/`):
-  closes the pilot's open questions on a real rootless host.
+  closes the pilot's open questions on a real rootless host. **Outstanding
+  gate**: not yet run — the development container hosting this work has no
+  `sudo` and no `CAP_SYS_ADMIN`, so a real rootless host is required.
   - [ ] slave propagation works without `podman unshare` / `--make-shared`;
   - [ ] confirm `sudo` is required (or not) for the host bind;
   - [ ] stop/start and reboot pickup of recorded mounts;
@@ -47,41 +49,41 @@ native hot-mount needs it and its spikes pass.
 
 ### Implementation
 
-- [ ] Add the `flex_mount_*` module surface (`FLEX_SUPPORTED`,
+- [x] Add the `flex_mount_*` module surface (`FLEX_SUPPORTED`,
   `FLEX_REAPPLY_AT`, add/remove/list/reapply/cleanup) to `podman.py` and
   `smolvm.py`; wire the shared `flexmounts.py` layer through
   `backend.active()`.
-- [ ] Shared layer: apply-then-record ordering with best-effort rollback on
+- [x] Shared layer: apply-then-record ordering with best-effort rollback on
   manifest-write failure; deferred-add reporting ("applied" / "deferred").
-- [ ] `up`: dispatch reapply at each backend's declared point (podman
+- [x] `up`: dispatch reapply at each backend's declared point (podman
   pre-start, smolvm post-start); warn-without-abort on failure. `rm`:
   cleanup plus flex-directory removal. `stop`: no-op for flex state.
-- [ ] CLI `mount` / `umount` / `mounts` (from the pilot), reporting applied vs
+- [x] CLI `mount` / `umount` / `mounts` (from the pilot), reporting applied vs
   deferred, and live/deferred state with reasons in `mounts`.
-- [ ] Unsupported platform/backend: warn-and-continue on `up`; refusal with a
+- [x] Unsupported platform/backend: warn-and-continue on `up`; refusal with a
   clear message on `mount`/`umount`.
-- [ ] Enforce the mode root layout everywhere: guest exports always at
+- [x] Enforce the mode root layout everywhere: guest exports always at
   `/home/cauldron/mounts/<rw|ro>/<name>` (smolvm targets included).
 
 ### Tests
 
-- [ ] Shared layer: name validation, duplicate-per-mode rejection,
+- [x] Shared layer: name validation, duplicate-per-mode rejection,
   malformed-manifest errors, manifest rollback path.
-- [ ] Podman native: recording fake asserts the `sudo mount --bind` /
+- [x] Podman native: recording fake asserts the `sudo mount --bind` /
   `umount` invocations and `rw,slave` / `ro,slave` root-mount arguments.
-- [ ] smolvm native: `CAULDRON_SMOLVM_PATH` recording fake asserts the
+- [x] smolvm native: `CAULDRON_SMOLVM_PATH` recording fake asserts the
   `machine mount` add/remove/ls invocations (syntax from S1, not from this
   doc).
-- [ ] Reapply-point dispatch; deferred add/remove against a stopped machine;
+- [x] Reapply-point dispatch; deferred add/remove against a stopped machine;
   `up` warn-without-abort; `rm` teardown.
-- [ ] Unsupported-platform behaviour.
+- [x] Unsupported-platform behaviour.
 
 ### Documentation
 
-- [ ] `docs/spec/cli.md`: `mount` / `umount` / `mounts`.
-- [ ] `docs/spec/config.md`: `flex_mounts` (toggle, recreation-time effect).
-- [ ] Security documentation: flex mounts are access-granting, not isolation.
-- [ ] `README.md`: flex mounts section (toggle, commands, sudo note);
+- [x] `docs/spec/cli.md`: `mount` / `umount` / `mounts`.
+- [x] `docs/spec/config.md`: `flex_mounts` (toggle, recreation-time effect).
+- [x] Security documentation: flex mounts are access-granting, not isolation.
+- [x] `README.md`: flex mounts section (toggle, commands, sudo note);
   testing notes if slow tests grow.
 
 ## Part 2 — FUSE-over-socket transport (DEFERRED)

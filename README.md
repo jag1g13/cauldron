@@ -11,6 +11,7 @@ Cauldron is a developer-friendly command-line tool for creating containerised de
 - Additional mounts, port forwards, and known-hosts entries declared in the config file.
 - Optional flex mounts for adding host directories to a running container without recreating it (Linux only).
 - Commands for checking dependencies, initialising projects, starting/restarting, stopping, removing, listing, executing into, and opening VSCode via Remote-SSH in containers.
+- Opt-in flex mounts: export host directories into a running environment at `/home/cauldron/mounts/{rw,ro}/<name>` without recreating it.
 
 ## Quick start
 
@@ -170,6 +171,42 @@ Project mounts override global mounts when they share the same `target`. If SELi
 
 ### Flex mounts
 
+Configured mounts are fixed at container creation. Flex mounts let a **running**
+project see new host directories without being recreated. They are opt-in:
+
+```toml
+[container]
+flex_mounts = true
+```
+
+```bash
+cauldron mount ~/projects/my-tool            # -> /home/cauldron/mounts/rw/my-tool
+cauldron mount ~/secrets --read-only         # -> /home/cauldron/mounts/ro/secrets
+cauldron mounts                              # name, mode, live state, reason
+cauldron umount my-tool
+```
+
+The export name is the source directory's basename. Entries are recorded per
+container in `~/.local/share/cauldron/flex-mounts/<container>/mounts.toml`,
+re-applied by `cauldron up`, and torn down by `cauldron rm`. The mechanism
+differs per backend but the contract above does not:
+
+- **Podman** (Linux only): host `mount --bind` under per-container roots that
+  are mounted into the container with `slave` propagation. Adds use `sudo`
+  unless Cauldron already runs as root.
+- **smolvm**: smolvm's native `machine mount` (unprivileged and live while the
+  machine runs). Machine mounts drop when the machine stops, so `up` re-applies
+  them; `mount`/`umount` against a stopped machine record the entry and defer
+  to the next `cauldron up`.
+
+On a platform or backend without support (for example Podman on macOS) `up`
+warns and continues, and `mount`/`umount` refuse. The toggle takes effect when
+the container is next (re)created. **Security:** flex mounts extend host access
+to the project — they are access-granting, not isolation (see
+[docs/security.md](docs/security.md)).
+
+### Flex mounts
+
 Flex mounts let a running container see new host directories without being recreated. Enable them with a toggle:
 
 ```toml
@@ -288,6 +325,7 @@ when a real `smolvm` is on `PATH` and `/dev/kvm` is writable by this user
 - [Architecture and design](docs/spec/overview.md)
 - [CLI reference](docs/spec/cli.md)
 - [Configuration reference](docs/spec/config.md)
+- [Security](docs/security.md)
 - [Nested Cauldron: smolvm inside Podman](docs/nested-cauldron.md)
 
 ## Status

@@ -116,7 +116,7 @@ Global and project mounts are merged by `target`. A project mount with the same 
 
 ### Flex mounts
 
-With `[container] flex_mounts = true`, Cauldron bind mounts a per-container directory into the container using slave mount propagation, so host bind mounts added under it appear live without recreating the container. Cauldron manages the host layout under `~/.local/share/cauldron/flex-mounts/<container>/`, records entries in a `mounts.toml` manifest, and exposes `cauldron mount`, `cauldron umount`, and `cauldron mounts`. Because it relies on Linux mount propagation and a privileged host bind mount, the feature is Linux only and uses `sudo` when adding mounts. See [FEAT02](features/FEAT02-flex-mounts.md) for the full design.
+With `[container] flex_mounts = true`, `cauldron mount` exports host directories into a running target at `/home/cauldron/mounts/rw/<name>` or `.../ro/<name>` without recreating it. A shared layer owns the transport-independent contract — name derivation and validation, the `mounts.toml` manifest under `~/.local/share/cauldron/flex-mounts/<container>/` (apply-then-record with rollback), re-apply on `up`, teardown on `rm`, and the `cauldron mount`/`umount`/`mounts` commands — while each backend provides a native transport behind a small module surface: Podman propagates host `mount --bind` operations through slave-propagated roots (Linux only, `sudo` unless root), and smolvm uses `machine mount` (unprivileged, dropped at machine stop and re-applied on `up`; adds against a stopped machine defer to the next `up`). See [FEAT04](features/FEAT04-portable-flex-mounts.md) for the full design.
 
 ### Ports
 

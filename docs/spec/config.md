@@ -167,9 +167,14 @@ Enable dynamic flex mounts for the container. Defaults to `false`. This is a boo
 flex_mounts = true
 ```
 
-When enabled, Cauldron creates `~/.local/share/cauldron/flex-mounts/<container>/rw` and `.../ro` (or under `$XDG_DATA_HOME` when set) and bind mounts them into the container at `/home/cauldron/mounts/rw` and `/home/cauldron/mounts/ro` with slave mount propagation (`rw,slave` / `ro,slave`). Host directories added under those roots appear live in a running container; see the [CLI reference](cli.md#mount) for `cauldron mount`, `cauldron umount`, and `cauldron mounts`.
+When enabled, `cauldron mount` / `umount` / `mounts` can export host directories into the running target at `/home/cauldron/mounts/rw/<name>` and `/home/cauldron/mounts/ro/<name>`, without recreating it. Recorded exports live in `~/.local/share/cauldron/flex-mounts/<container>/mounts.toml` (or under `$XDG_DATA_HOME` when set); `cauldron up` re-applies them and `cauldron rm` tears them down. See the [CLI reference](cli.md#mount).
 
-Flex mounts are Linux only. On other platforms the toggle is accepted but ignored with a warning. A malformed manifest is reported as an error when flex mounts are used.
+Transport per backend:
+
+- **podman** (Linux only): the two host roots under the container's flex directory are mounted into the container at creation with slave propagation (`rw,slave` / `ro,slave`), and exports are host `mount --bind` operations (run with `sudo` unless Cauldron already runs as root).
+- **smolvm**: exports use smolvm's native `machine mount` (unprivileged, live while the machine runs). Machine mounts drop when the machine stops, so every `cauldron up` re-applies the recorded entries; `mount`/`umount` against a stopped machine record (or forget) the entry and report it deferred to the next `up`.
+
+The toggle only takes effect when the container is (re)created (`cauldron up --build`), because the Podman flex roots are creation-time mounts. On a platform or backend without flex support (for example Podman on macOS) the toggle is accepted: `cauldron up` warns and continues without flex mounts, and `mount`/`umount` refuse. A malformed manifest is reported as an error when flex mounts are used, never silently dropped.
 
 #### `ports`
 
