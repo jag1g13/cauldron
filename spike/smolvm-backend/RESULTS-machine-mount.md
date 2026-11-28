@@ -29,6 +29,7 @@ smolvm machine mount ls     --name <M> [--json]
 | `ls` (text) | One line per mount: `<host> -> <guest>`. |
 | `ls` (json) | `[{"share": "m<hex>", "source": "<host>", "target": "<guest>", "readOnly": <bool>}]` — feeds `flex_mount_list`; match on `target` (and `readOnly`). |
 | Duplicate target | `add` refuses rc 1: `attach mount: <guest> already has an attached mount` — even when the source differs (source-agnostic target lock). |
+| Overlapping sources (found in the live CLI end-to-end) | `add` refuses rc 1 when the source is inside (or around) an already-attached source: `attach mount: <src2> overlaps <src1>, already attached at <target>; a directory can be attached once, and not inside or around another attached directory`. Cauldron's reapply surfaces this as a warning and the entry stays `not mounted`. |
 | Missing host source | `add` refuses rc 1 host-side: `mount source not found: <host>`. |
 | `remove` | `Unmounted <guest> from '<machine>'`, rc 0. The (now-empty) guest mount-point directory remains. Removing an unattached target fails rc 1: `detach mount: nothing is attached at <guest>`. |
 | Unknown machine | rc 1, `vm not found` (json form above). |
