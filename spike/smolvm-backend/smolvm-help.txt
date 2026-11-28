@@ -609,3 +609,55 @@ Options:
       --state-dir <PATH>             Keep all smolvm state (machines, images, caches, the database) under PATH instead of the user's default directories, for example to run a second engine version beside an installed one. Not supported on Windows
   -t, --timeout <SECONDS>            Seconds the workload gets to exit after its stop signal before it is killed, instead of the machine's stop timeout (0 kills it at once)
   -h, --help                         Print help
+
+## machine mount
+Mount or unmount host directories on a running machine, without a restart
+
+Usage: smolvm machine mount [OPTIONS] <COMMAND>
+
+Commands:
+  add     Mount a host directory into a running machine, without restarting it. The mount lasts until the machine stops; use `machine update -v` to keep one across restarts
+  remove  Unmount a directory added with `mount add`, without restarting [alias: rm]
+  ls      List the directories mounted with `mount add` since the machine started
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --error-format <ERROR_FORMAT>  How a failure is reported on stderr: `text`, or `json` for `{"error":{"code":"NOT_FOUND","message":"…"}}` with a stable code [default: text] [possible values: text, json]
+      --state-dir <PATH>             Keep all smolvm state (machines, images, caches, the database) under PATH instead of the user's default directories, for example to run a second engine version beside an installed one
+  -h, --help                         Print help
+
+## machine mount add
+Mount a host directory into a running machine, without restarting it. The mount lasts until the machine stops; use `machine update -v` to keep one across restarts
+
+Usage: smolvm machine mount add [OPTIONS] --volume <HOST:GUEST[:ro]>
+
+Options:
+      --error-format <ERROR_FORMAT>  How a failure is reported on stderr: `text`, or `json` for `{"error":{"code":"NOT_FOUND","message":"…"}}` with a stable code [default: text] [possible values: text, json]
+  -n, --name <NAME>                  Running machine (default: "default") [env: SMOLVM_MACHINE_NAME=]
+      --state-dir <PATH>             Keep all smolvm state (machines, images, caches, the database) under PATH instead of the user's default directories, for example to run a second engine version beside an installed one
+  -v, --volume <HOST:GUEST[:ro]>     Host directory and guest path, as for `-v` (HOST:GUEST[:ro])
+  -h, --help                         Print help
+
+## machine mount remove
+Unmount a directory added with `mount add`, without restarting
+
+Usage: smolvm machine mount remove [OPTIONS] --target <GUEST>
+
+Options:
+      --error-format <ERROR_FORMAT>  How a failure is reported on stderr: `text`, or `json` for `{"error":{"code":"NOT_FOUND","message":"…"}}` with a stable code [default: text] [possible values: text, json]
+  -n, --name <NAME>                  Running machine (default: "default") [env: SMOLVM_MACHINE_NAME=]
+      --state-dir <PATH>             Keep all smolvm state (machines, images, caches, the database) under PATH instead of the user's default directories, for example to run a second engine version beside an installed one
+  -t, --target <GUEST>               Guest path the directory is mounted at
+  -h, --help                         Print help
+
+## machine mount ls
+List the directories mounted with `mount add` since the machine started
+
+Usage: smolvm machine mount ls [OPTIONS]
+
+Options:
+      --error-format <ERROR_FORMAT>  How a failure is reported on stderr: `text`, or `json` for `{"error":{"code":"NOT_FOUND","message":"…"}}` with a stable code [default: text] [possible values: text, json]
+  -n, --name <NAME>                  Machine (default: "default") [env: SMOLVM_MACHINE_NAME=]
+      --json                         Output in JSON format
+      --state-dir <PATH>             Keep all smolvm state (machines, images, caches, the database) under PATH instead of the user's default directories, for example to run a second engine version beside an installed one
+  -h, --help                         Print help
