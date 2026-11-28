@@ -20,6 +20,9 @@ Options that apply to individual commands (for example `--name`) are listed unde
 | [`up`](#up) | Start or restart the project's container, building the image if needed. |
 | [`stop`](#stop) | Stop the project's container. |
 | [`rm`](#rm) | Remove the project's container. |
+| [`mount`](#mount) | Export a host directory into the project's flex-mount roots. |
+| [`umount`](#umount) | Remove a flex mount from a container. |
+| [`mounts`](#mounts) | List a container's flex mounts. |
 | [`ps`](#ps) | List Cauldron-managed containers. |
 | [`exec`](#exec) | Open a shell or run a command in the project's container, starting it if needed. |
 | [`code`](#code) | Open the project directory in VSCode via Remote-SSH, starting the container if needed. |
@@ -124,7 +127,58 @@ Removes the container for the current project directory.
 | `--name NAME` | Remove `NAME` instead of the default project container. |
 | `--force` | Stop the container if it is running, then remove it. |
 
-By default, `rm` only removes a stopped container.
+By default, `rm` only removes a stopped container. Removing a container also unmounts any flex mounts of theirs and deletes the container's flex directory (`~/.local/share/cauldron/flex-mounts/<container>`).
+
+## `mount`
+
+```text
+cauldron mount SOURCE [OPTIONS]
+```
+
+Exports a host directory into the project's flex-mount roots so it appears inside a running target without recreating it, at `/home/cauldron/mounts/rw/<name>` (or `ro/`). Requires `[container] flex_mounts = true` and a backend/platform with flex-mount support.
+
+### Options
+
+| Option | Description |
+|---|---|
+| `--read-only` | Place the export under the read-only root (`/home/cauldron/mounts/ro`) instead of the read/write root. |
+| `--name NAME` | Use `NAME` instead of the default project container. |
+
+### Behaviour
+
+- `SOURCE` must be an existing directory; the export name is its basename and must be unique within the chosen root (the same name may exist in both roots).
+- Apply, then record: the backend operation runs first and only then the entry is written to the container's `mounts.toml`; if the manifest write fails the backend operation is reversed. Nothing is recorded when the backend fails.
+- **Applied vs deferred**: with the Podman backend the host bind lands whether or not the container runs (output says `Mounted ...`). With the smolvm backend a stopped machine cannot be hot-mounted, so the entry is recorded and the output says it is deferred to the next `cauldron up`.
+- On a backend/platform without flex support (macOS Podman propagation, a smolvm without `machine mount`) the command refuses with a clear message.
+
+## `umount`
+
+```text
+cauldron umount NAME [OPTIONS]
+```
+
+Removes a flex mount: the backend unmount runs first (a no-op when the target is not running, since nothing is attached there), then the manifest entry is dropped.
+
+### Options
+
+| Option | Description |
+|---|---|
+| `--read-only` / `--rw` | Restrict the lookup to the read-only or read/write root. Required when the same name exists in both. |
+| `--name NAME` | Use `NAME` instead of the default project container. |
+
+## `mounts`
+
+```text
+cauldron mounts [OPTIONS]
+```
+
+Lists a container's recorded flex mounts with name, mode (`rw`/`ro`), live state, source, and — when inactive — a reason (`target stopped`, `source missing`, `transport unavailable`, `not mounted`). Live state is queried from the backend at call time and never persisted.
+
+### Options
+
+| Option | Description |
+|---|---|
+| `--name NAME` | Use `NAME` instead of the default project container. |
 
 ## `ps`
 
@@ -227,6 +281,13 @@ cauldron exec --interactive --no-tty opencode acp
 
 # Open the project in VSCode
 cauldron code
+
+# Export a host directory live (requires flex_mounts = true)
+cauldron mount ~/projects/my-tool
+
+# List and remove flex mounts
+cauldron mounts
+cauldron umount my-tool
 
 # Stop and remove the container
 cauldron stop

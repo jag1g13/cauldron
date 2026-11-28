@@ -9,7 +9,7 @@ import tempfile
 import threading
 import warnings
 
-from cauldron import imagebuild
+from cauldron import flexmounts, imagebuild
 from cauldron.project import DEFAULT_CONTAINER_PREFIX
 
 BASE_IMAGE = "docker.io/library/debian:trixie-slim"
@@ -642,6 +642,181 @@ def find_port_owner(host_port):
     except (TypeError, ValueError):
         return []
     return [c["name"] for c in list_containers() if port in c.get("host_ports", [])]
+
+
+# --------------------------------------------------------------------------
+# Flex mounts (native transport: host bind + slave propagation)
+# --------------------------------------------------------------------------
+
+FLEX_REAPPLY_AT = "pre-start"
+
+
+def _flex_supported():
+    """Return True: flex mounts rely on Linux mount propagation."""
+    return sys.platform.startswith("linux")
+
+
+FLEX_SUPPORTED = _flex_supported
+
+
+def _mount_bin():
+    """Return the mount executable to invoke (overridable for tests)."""
+    return os.environ.get("CAULDRON_MOUNT_PATH", "mount")
+
+
+def _umount_bin():
+    """Return the umount executable to invoke (overridable for tests)."""
+    return os.environ.get("CAULDRON_UMOUNT_PATH", "umount")
+
+
+def _sudo_prefix():
+    """Return the privilege prefix for host mount operations."""
+    return [] if os.geteuid() == 0 else ["sudo"]
+
+
+def flex_mount_argv(source, destination):
+    """Build the host command that bind mounts ``source`` to ``destination``."""
+    return [*_sudo_prefix(), _mount_bin(), "--bind", str(source), str(destination)]
+
+
+def flex_umount_argv(destination):
+    """Build the host command that unmounts ``destination``."""
+    return [*_sudo_prefix(), _umount_bin(), str(destination)]
+
+
+def _run_host(args):
+    """Run a plain host command; return a CompletedProcess (rc 1 if missing)."""
+    try:
+        return subprocess.run(args, capture_output=True, text=True)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(
+            args=args, returncode=1, stdout="", stderr=f"{args[0]} not found"
+        )
+
+
+def propagation(path):
+    """Return the mount propagation of the filesystem containing ``path``.
+
+    Returns a value such as ``"private"``, ``"shared"``, or ``"slave"``, or
+    None when it cannot be determined (for example, ``findmnt`` is missing).
+    """
+    result = _run_host(["findmnt", "-n", "-o", "PROPAGATION", "--target", str(path)])
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
+def flex_root_mounts(container):
+    """Return the flex roots as creation-time mounts for the container.
+
+    The two host roots are mounted at the two-root layout with ``slave``
+    (not ``rslave``) propagation, so container-side mounts never propagate
+    back to the host.
+    """
+    return [
+        {
+            "source": str(flexmounts.root_dir(container, False)),
+            "target": flexmounts.CONTAINER_RW,
+            "options": "rw,slave",
+        },
+        {
+            "source": str(flexmounts.root_dir(container, True)),
+            "target": flexmounts.CONTAINER_RO,
+            "options": "ro,slave",
+        },
+    ]
+
+
+def _flex_destination(container, name, read_only):
+    return flexmounts.root_dir(container, read_only) / name
+
+
+def flex_mount_add(container, name, source, read_only, target):
+    """Bind ``source`` into the container's host flex root (always live).
+
+    A host bind lands whether or not the container is running: a stopped
+    container sees it at its next start, because the flex root itself is a
+    creation-time mount. Returns ``"applied"``.
+    """
+    destination = _flex_destination(container, name, read_only)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.mkdir(parents=True, exist_ok=True)
+    result = _run_host(flex_mount_argv(source, destination))
+    if result.returncode != 0:
+        try:
+            destination.rmdir()
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"Failed to bind mount {source} to {destination}: "
+            f"{(result.stderr or '').strip()}"
+        )
+    return "applied"
+
+
+def flex_mount_remove(container, name, read_only, target):
+    """Unmount a recorded export from the host flex root."""
+    destination = _flex_destination(container, name, read_only)
+    if destination.exists() and os.path.ismount(destination):
+        result = _run_host(flex_umount_argv(destination))
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Failed to unmount {destination}: {(result.stderr or '').strip()}"
+            )
+    if destination.exists():
+        try:
+            destination.rmdir()
+        except OSError:
+            pass
+
+
+def flex_mount_list(container, entries):
+    """Return ``{guest_target: active}`` from host mount-table presence."""
+    return {
+        flexmounts.entry_target(e["name"], e["read_only"]): os.path.ismount(
+            _flex_destination(container, e["name"], e["read_only"])
+        )
+        for e in entries
+    }
+
+
+def flex_mount_reapply(container, entries, warn):
+    """Re-bind recorded exports that are not currently mounted (host-side).
+
+    Warns (never raises) per entry, and once when the host filesystem
+    holding the flex roots is ``private`` (propagation then cannot deliver
+    new binds into running containers).
+    """
+    prop = propagation(flexmounts.flex_root(container))
+    if prop == "private":
+        warn(
+            "the host mount containing the flex directory is private, so "
+            "mounts may not propagate into the container. Make it shared on "
+            "the host (for example: sudo mount --make-shared /)"
+        )
+    for entry in entries:
+        destination = _flex_destination(container, entry["name"], entry["read_only"])
+        if os.path.ismount(destination):
+            continue
+        source = pathlib.Path(entry["source"])
+        if not source.is_dir():
+            warn(f"Flex mount source is missing: {source}")
+            continue
+        destination.mkdir(parents=True, exist_ok=True)
+        result = _run_host(flex_mount_argv(source, destination))
+        if result.returncode != 0:
+            warn(
+                f"Failed to re-apply flex mount {entry['name']!r}: "
+                f"{(result.stderr or '').strip()}"
+            )
+
+
+def flex_mount_cleanup(container, entries):
+    """Best-effort unmount of all recorded exports (host side)."""
+    for entry in entries:
+        destination = _flex_destination(container, entry["name"], entry["read_only"])
+        if destination.exists() and os.path.ismount(destination):
+            _run_host(flex_umount_argv(destination))
 
 
 # --------------------------------------------------------------------------

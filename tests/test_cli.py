@@ -13,7 +13,10 @@ from unittest.mock import patch
 
 from click.testing import CliRunner
 
+from cauldron import flexmounts
+from cauldron import podman as podman_module
 from cauldron import podman_remote
+from cauldron import smolvm as smolvm_module
 from cauldron import ssh
 from cauldron.cli import _tty_flags, cli
 
@@ -1429,3 +1432,312 @@ def test_init_keeps_existing_files():
             == '[env]\nFOO = "bar"\n'
         )
         assert pathlib.Path(".cauldron/post_build.sh").read_text() == "custom\n"
+
+
+# ---------------------------------------------------------------------------
+# Flex mounts (transport-agnostic CLI)
+# ---------------------------------------------------------------------------
+
+
+def _write_flex_project(tmp_path, monkeypatch, backend=None):
+    """Create a flex-enabled project (optionally on the smolvm backend)."""
+    cauldron_dir = tmp_path / ".cauldron"
+    cauldron_dir.mkdir(parents=True, exist_ok=True)
+    text = "[container]\nflex_mounts = true\n"
+    if backend:
+        text += f'[backend]\ntype = "{backend}"\n'
+    (cauldron_dir / "cauldron.toml").write_text(text)
+    monkeypatch.chdir(tmp_path)
+
+
+def _recorded_entry(flex_home, tmp_path, container, name="data", read_only=False):
+    """Record a manifest entry backed by a real source dir; return the entry."""
+    source = tmp_path / name
+    source.mkdir(exist_ok=True)
+    entries = flexmounts.load_manifest(container)
+    flexmounts.save_manifest(
+        container,
+        entries + [{"name": name, "source": str(source), "read_only": read_only}],
+    )
+    return {"name": name, "source": str(source), "read_only": read_only}
+
+
+def _project_container(tmp_path):
+    return f"cauldron-{tmp_path.name}"
+
+
+def test_mount_requires_flex_mounts_enabled(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "src"
+    source.mkdir()
+    result = invoke(["mount", str(source)])
+    assert result.exit_code != 0
+    assert "not enabled" in result.output
+
+
+def test_mount_applies_live_and_records(fake_mount, flex_home, tmp_path, monkeypatch):
+    _write_flex_project(tmp_path, monkeypatch)
+    source = tmp_path / "src"
+    source.mkdir()
+    result = invoke(["mount", str(source)])
+    assert result.exit_code == 0, result.output
+    assert f"Mounted {source} at /home/cauldron/mounts/rw/src." in result.output
+    assert fake_mount.calls()[0][:2] == ["mount", "--bind"]
+    assert flexmounts.load_manifest(_project_container(tmp_path)) == [
+        {"name": "src", "source": str(source), "read_only": False}
+    ]
+
+
+def test_mount_reports_deferred_for_stopped_smolvm(
+    fake_smolvm, flex_home, tmp_path, monkeypatch
+):
+
+    _write_flex_project(tmp_path, monkeypatch, backend="smolvm")
+    fake_smolvm.respond(
+        ["machine", "ls", "--json"],
+        stdout=json.dumps([{"name": _project_container(tmp_path), "state": "stopped"}]),
+    )
+    source = tmp_path / "src"
+    source.mkdir()
+    result = invoke(["mount", str(source)])
+    assert result.exit_code == 0, result.output
+    assert "deferred to the next cauldron up" in result.output
+    assert not any(
+        call[:3] == ["machine", "mount", "add"] and "--volume" in call
+        for call in fake_smolvm.calls()
+    )
+    entries = flexmounts.load_manifest(_project_container(tmp_path))
+    assert [e["name"] for e in entries] == ["src"]
+
+
+def test_mount_rejects_duplicate(fake_mount, flex_home, tmp_path, monkeypatch):
+    _write_flex_project(tmp_path, monkeypatch)
+    source = tmp_path / "src"
+    source.mkdir()
+    assert invoke(["mount", str(source)]).exit_code == 0
+    result = invoke(["mount", str(source)])
+    assert result.exit_code != 0
+    assert "already exists" in result.output
+
+
+def test_umount_removes_mount_and_entry(fake_mount, flex_home, tmp_path, monkeypatch):
+    _write_flex_project(tmp_path, monkeypatch)
+    container = _project_container(tmp_path)
+    _recorded_entry(flex_home, tmp_path, container)
+    result = invoke(["umount", "data", "--name", container])
+    assert result.exit_code == 0, result.output
+    assert "Unmounted data (rw)" in result.output
+    assert flexmounts.load_manifest(container) == []
+
+
+def test_umount_stopped_smolvm_record_only(
+    fake_smolvm, flex_home, tmp_path, monkeypatch
+):
+    _write_flex_project(tmp_path, monkeypatch, backend="smolvm")
+    container = _project_container(tmp_path)
+    fake_smolvm.respond(
+        ["machine", "ls", "--json"],
+        stdout=json.dumps([{"name": container, "state": "stopped"}]),
+    )
+    _recorded_entry(flex_home, tmp_path, container)
+    result = invoke(["umount", "data", "--name", container])
+    assert result.exit_code == 0, result.output
+    assert flexmounts.load_manifest(container) == []
+    assert not any(
+        call[:3] == ["machine", "mount", "remove"] for call in fake_smolvm.calls()
+    )
+
+
+def test_umount_unknown_entry_fails(fake_mount, flex_home, tmp_path, monkeypatch):
+    _write_flex_project(tmp_path, monkeypatch)
+    result = invoke(["umount", "ghost"])
+    assert result.exit_code != 0
+    assert "does not exist" in result.output
+
+
+def test_mounts_shows_inactive_with_reason(
+    flex_home, fake_podman, tmp_path, monkeypatch
+):
+    _write_flex_project(tmp_path, monkeypatch)
+    container = _project_container(tmp_path)
+    _recorded_entry(flex_home, tmp_path, container)
+    container_is_running(fake_podman, running=False)
+    result = invoke(["mounts", "--name", container])
+    assert result.exit_code == 0, result.output
+    assert "inactive" in result.output
+    assert "target stopped" in result.output
+
+
+def test_mounts_shows_active(flex_home, fake_podman, tmp_path, monkeypatch):
+    import os
+
+    _write_flex_project(tmp_path, monkeypatch)
+    container = _project_container(tmp_path)
+    _recorded_entry(flex_home, tmp_path, container)
+    container_is_running(fake_podman, running=True)
+    monkeypatch.setattr(os.path, "ismount", lambda path: True)
+    result = invoke(["mounts", "--name", container])
+    assert result.exit_code == 0, result.output
+    assert "active" in result.output
+    assert "inactive" not in result.output
+
+
+def test_mounts_empty(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    result = invoke(["mounts"])
+    assert result.exit_code == 0
+    assert "No flex mounts" in result.output
+
+
+def test_mount_refuses_unsupported_platform(flex_home, tmp_path, monkeypatch):
+    _write_flex_project(tmp_path, monkeypatch)
+    monkeypatch.setattr(podman_module, "FLEX_SUPPORTED", lambda: False)
+    source = tmp_path / "src"
+    source.mkdir()
+    result = invoke(["mount", str(source)])
+    assert result.exit_code != 0
+    assert "not supported" in result.output
+
+
+def test_umount_refuses_unsupported_platform(flex_home, tmp_path, monkeypatch):
+    _write_flex_project(tmp_path, monkeypatch)
+    monkeypatch.setattr(podman_module, "FLEX_SUPPORTED", lambda: False)
+    result = invoke(["umount", "data"])
+    assert result.exit_code != 0
+    assert "not supported" in result.output
+
+
+def test_up_warns_and_continues_when_unsupported(
+    fake_podman, flex_home, tmp_path, monkeypatch
+):
+    _write_flex_project(tmp_path, monkeypatch)
+    monkeypatch.setattr(podman_module, "FLEX_SUPPORTED", lambda: False)
+    containers_exist(fake_podman, returncode=1)
+    container_is_running(fake_podman)
+    result = invoke(["up"])
+    assert result.exit_code == 0, result.output
+    assert "not supported on this platform/backend" in result.output
+    runs = [c for c in fake_podman.calls() if c[:1] == ["run"]]
+    assert runs and not any("/home/cauldron/mounts" in arg for arg in runs[0])
+
+
+def test_up_adds_flex_root_mounts_at_creation(
+    fake_podman, flex_home, tmp_path, monkeypatch
+):
+    _write_flex_project(tmp_path, monkeypatch)
+    container = _project_container(tmp_path)
+    containers_exist(fake_podman, returncode=1)
+    container_is_running(fake_podman)
+    result = invoke(["up"])
+    assert result.exit_code == 0, result.output
+    root = flex_home / "cauldron" / "flex-mounts" / container
+    run = next(c for c in fake_podman.calls() if c[:1] == ["run"])
+    assert f"{root}/rw:/home/cauldron/mounts/rw:rw,slave" in run
+    assert f"{root}/ro:/home/cauldron/mounts/ro:ro,slave" in run
+
+
+def test_up_without_toggle_adds_no_flex_mounts(
+    fake_podman, flex_home, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    containers_exist(fake_podman, returncode=1)
+    container_is_running(fake_podman)
+    result = invoke(["up"])
+    assert result.exit_code == 0, result.output
+    run = next(c for c in fake_podman.calls() if c[:1] == ["run"])
+    assert not any("/home/cauldron/mounts" in arg for arg in run)
+
+
+def test_up_podman_reapplies_pre_start(
+    fake_podman, fake_mount, flex_home, tmp_path, monkeypatch
+):
+    """Recorded binds land before the container is created (pre-start)."""
+    _write_flex_project(tmp_path, monkeypatch)
+    container = _project_container(tmp_path)
+    _recorded_entry(flex_home, tmp_path, container)
+    containers_exist(fake_podman, returncode=1)
+    container_is_running(fake_podman)
+
+    order = []
+    real_reapply = flexmounts.reapply
+    monkeypatch.setattr(
+        flexmounts,
+        "reapply",
+        lambda *a, **k: (order.append("reapply"), real_reapply(*a, **k))[1],
+    )
+    real_run = podman_module.run_container
+
+    def record_run(*args, **kwargs):
+        order.append("run")
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(podman_module, "run_container", record_run)
+
+    result = invoke(["up"])
+    assert result.exit_code == 0, result.output
+    assert order == ["reapply", "run"]
+    binds = [c for c in fake_mount.calls() if c[:2] == ["mount", "--bind"]]
+    assert binds and binds[0][2].endswith("/data")
+
+
+def test_up_smolvm_reapplies_post_start(fake_smolvm, flex_home, tmp_path, monkeypatch):
+    """Machine mounts are re-applied after the machine has started."""
+    _write_flex_project(tmp_path, monkeypatch, backend="smolvm")
+    container = _project_container(tmp_path)
+    _recorded_entry(flex_home, tmp_path, container)
+    fake_smolvm.respond(["machine", "exists"], returncode=1)
+    monkeypatch.setattr(smolvm_module, "container_exists", lambda name: False)
+    monkeypatch.setattr(smolvm_module, "image_exists", lambda tag: True)
+    monkeypatch.setattr(smolvm_module, "container_running", lambda name: True)
+
+    order = []
+    real_reapply = flexmounts.reapply
+    monkeypatch.setattr(
+        flexmounts,
+        "reapply",
+        lambda *a, **k: (order.append("reapply"), real_reapply(*a, **k))[1],
+    )
+
+    def record_run(*args, **kwargs):
+        order.append("run")
+        return subprocess.CompletedProcess(args=[], returncode=0)
+
+    monkeypatch.setattr(smolvm_module, "run_container", record_run)
+
+    result = invoke(["up"])
+    assert result.exit_code == 0, result.output
+    assert order == ["run", "reapply"]
+    adds = [
+        c
+        for c in fake_smolvm.calls()
+        if c[:3] == ["machine", "mount", "add"] and "--volume" in c
+    ]
+    assert adds and adds[0][-1].endswith("/home/cauldron/mounts/rw/data")
+
+
+def test_up_warn_without_abort_on_reapply_failure(
+    fake_podman, fake_mount, flex_home, tmp_path, monkeypatch
+):
+    _write_flex_project(tmp_path, monkeypatch)
+    container = _project_container(tmp_path)
+    _recorded_entry(flex_home, tmp_path, container)
+    containers_exist(fake_podman, returncode=1)
+    container_is_running(fake_podman)
+    fake_mount.respond(["mount", "--bind"], stderr="boom", returncode=32)
+    result = invoke(["up"])
+    assert result.exit_code == 0, result.output
+    assert "Warning:" in result.output
+    assert "Failed to re-apply flex mount 'data'" in result.output
+
+
+def test_rm_cleans_flex_state(
+    fake_podman, fake_mount, flex_home, tmp_path, monkeypatch
+):
+    _write_flex_project(tmp_path, monkeypatch)
+    container = _project_container(tmp_path)
+    _recorded_entry(flex_home, tmp_path, container)
+    containers_exist(fake_podman, returncode=0)
+    container_is_running(fake_podman, running=False)
+    result = invoke(["rm", "--name", container])
+    assert result.exit_code == 0, result.output
+    assert not flexmounts.flex_root(container).exists()

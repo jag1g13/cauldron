@@ -6,6 +6,7 @@ Argument-level behaviour is asserted through the recording fake (see
 tested directly.
 """
 
+import os
 from unittest.mock import patch
 
 import pytest
@@ -926,3 +927,202 @@ def test_has_selinux_option_detects_labels():
     assert podman._has_selinux_option("ro,Z") is True
     assert podman._has_selinux_option("z") is True
     assert podman._has_selinux_option("ro") is False
+
+
+# ---------------------------------------------------------------------------
+# Flex mounts: native transport (host bind + slave propagation)
+# ---------------------------------------------------------------------------
+
+
+def test_flex_supported_is_linux_probe():
+    import sys
+
+    assert podman._flex_supported() == sys.platform.startswith("linux")
+    assert callable(podman.FLEX_SUPPORTED)
+    assert podman.FLEX_REAPPLY_AT == "pre-start"
+
+
+def test_flex_mount_argv_adds_sudo_for_unprivileged(monkeypatch):
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    assert podman.flex_mount_argv("/host/src", "/flex/rw/src") == [
+        "sudo",
+        "mount",
+        "--bind",
+        "/host/src",
+        "/flex/rw/src",
+    ]
+
+
+def test_flex_mount_argv_root_uses_configured_binary(monkeypatch):
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setenv("CAULDRON_MOUNT_PATH", "/usr/local/bin/mount")
+    assert podman.flex_mount_argv("/s", "/d") == [
+        "/usr/local/bin/mount",
+        "--bind",
+        "/s",
+        "/d",
+    ]
+
+
+def test_flex_umount_argv_adds_sudo_for_unprivileged(monkeypatch):
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    assert podman.flex_umount_argv("/flex/rw/src") == [
+        "sudo",
+        "umount",
+        "/flex/rw/src",
+    ]
+
+
+def test_flex_root_mounts_use_two_root_slave_layout(flex_home):
+    mounts = podman.flex_root_mounts("c1")
+    assert [m["target"] for m in mounts] == [
+        "/home/cauldron/mounts/rw",
+        "/home/cauldron/mounts/ro",
+    ]
+    assert [m["options"] for m in mounts] == ["rw,slave", "ro,slave"]
+    assert mounts[0]["source"] == str(
+        flex_home / "cauldron" / "flex-mounts" / "c1" / "rw"
+    )
+    assert mounts[1]["source"] == str(
+        flex_home / "cauldron" / "flex-mounts" / "c1" / "ro"
+    )
+
+
+def test_flex_mount_add_binds_via_recording_fake(fake_mount, flex_home, tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    outcome = podman.flex_mount_add(
+        "c1", "data", str(source), False, "/home/cauldron/mounts/rw/data"
+    )
+    assert outcome == "applied"
+    destination = flex_home / "cauldron" / "flex-mounts" / "c1" / "rw" / "data"
+    assert destination.is_dir()
+    assert fake_mount.calls() == [["mount", "--bind", str(source), str(destination)]]
+
+
+def test_flex_mount_add_read_only_same_bind(fake_mount, flex_home, tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    podman.flex_mount_add(
+        "c1", "data", str(source), True, "/home/cauldron/mounts/ro/data"
+    )
+    call = fake_mount.calls()[0]
+    assert call[:3] == ["mount", "--bind", str(source)]
+    assert call[3].endswith("flex-mounts/c1/ro/data")
+
+
+def test_flex_mount_add_failure_raises_and_cleans_up(fake_mount, flex_home, tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    fake_mount.respond(["mount", "--bind"], stderr="boom", returncode=32)
+    with pytest.raises(RuntimeError, match="boom"):
+        podman.flex_mount_add(
+            "c1", "data", str(source), False, "/home/cauldron/mounts/rw/data"
+        )
+    destination = flex_home / "cauldron" / "flex-mounts" / "c1" / "rw" / "data"
+    assert not destination.exists()
+
+
+def test_flex_mount_remove_unmounts_and_removes_dir(fake_mount, flex_home, monkeypatch):
+    destination = flex_home / "cauldron" / "flex-mounts" / "c1" / "rw" / "data"
+    destination.mkdir(parents=True)
+    monkeypatch.setattr(os.path, "ismount", lambda path: True)
+    podman.flex_mount_remove("c1", "data", False, "/home/cauldron/mounts/rw/data")
+    assert fake_mount.calls() == [["umount", str(destination)]]
+    assert not destination.exists()
+
+
+def test_flex_mount_remove_not_mounted_just_cleans_dir(fake_mount, flex_home):
+    destination = flex_home / "cauldron" / "flex-mounts" / "c1" / "rw" / "data"
+    destination.mkdir(parents=True)
+    podman.flex_mount_remove("c1", "data", False, "/home/cauldron/mounts/rw/data")
+    assert fake_mount.calls() == []
+    assert not destination.exists()
+
+
+def test_flex_mount_remove_unmount_failure_raises(fake_mount, flex_home, monkeypatch):
+    destination = flex_home / "cauldron" / "flex-mounts" / "c1" / "rw" / "data"
+    destination.mkdir(parents=True)
+    monkeypatch.setattr(os.path, "ismount", lambda path: True)
+    fake_mount.respond([], stderr="busy", returncode=32)
+    with pytest.raises(RuntimeError, match="busy"):
+        podman.flex_mount_remove("c1", "data", False, "/home/cauldron/mounts/rw/data")
+    assert destination.exists()
+
+
+def test_flex_mount_list_maps_targets_to_ismount(flex_home, monkeypatch):
+    entries = [
+        {"name": "a", "source": "/a", "read_only": False},
+        {"name": "b", "source": "/b", "read_only": True},
+    ]
+    mounted = {str(flex_home / "cauldron" / "flex-mounts" / "c1" / "rw" / "a")}
+    monkeypatch.setattr(os.path, "ismount", lambda path: str(path) in mounted)
+    assert podman.flex_mount_list("c1", entries) == {
+        "/home/cauldron/mounts/rw/a": True,
+        "/home/cauldron/mounts/ro/b": False,
+    }
+
+
+def test_flex_mount_reapply_skips_mounted_binds_missing(
+    fake_mount, flex_home, tmp_path, monkeypatch
+):
+
+    good = tmp_path / "good"
+    good.mkdir()
+    entries = [
+        {"name": "good", "source": str(good), "read_only": False},
+        {"name": "gone", "source": str(tmp_path / "gone"), "read_only": False},
+        {"name": "live", "source": str(good), "read_only": False},
+    ]
+    mounted_dest = flex_home / "cauldron" / "flex-mounts" / "c1" / "rw" / "live"
+    mounted_dest.mkdir(parents=True)
+    monkeypatch.setattr(os.path, "ismount", lambda path: str(path) == str(mounted_dest))
+    monkeypatch.setattr(podman, "propagation", lambda path: "shared")
+    warnings = []
+    podman.flex_mount_reapply("c1", entries, warn=warnings.append)
+    binds = [c for c in fake_mount.calls() if c[:2] == ["mount", "--bind"]]
+    assert len(binds) == 1
+    assert binds[0][2] == str(good)
+    assert any("source is missing" in w for w in warnings)
+
+
+def test_flex_mount_reapply_warns_on_bind_failure(
+    fake_mount, flex_home, tmp_path, monkeypatch
+):
+    good = tmp_path / "good"
+    good.mkdir()
+    fake_mount.respond(["mount", "--bind"], stderr="nope", returncode=32)
+    monkeypatch.setattr(podman, "propagation", lambda path: "shared")
+    warnings = []
+    podman.flex_mount_reapply(
+        "c1",
+        [{"name": "good", "source": str(good), "read_only": False}],
+        warn=warnings.append,
+    )
+    assert any("Failed to re-apply flex mount 'good'" in w for w in warnings)
+
+
+def test_flex_mount_reapply_warns_on_private_propagation(
+    fake_mount, flex_home, tmp_path, monkeypatch
+):
+    good = tmp_path / "good"
+    good.mkdir()
+    monkeypatch.setattr(podman, "propagation", lambda path: "private")
+    warnings = []
+    podman.flex_mount_reapply(
+        "c1",
+        [{"name": "good", "source": str(good), "read_only": False}],
+        warn=warnings.append,
+    )
+    assert any("private" in w and "make-shared" in w for w in warnings)
+
+
+def test_flex_mount_cleanup_unmounts_ignoring_errors(
+    fake_mount, flex_home, monkeypatch
+):
+    a = flex_home / "cauldron" / "flex-mounts" / "c1" / "rw" / "a"
+    a.mkdir(parents=True)
+    monkeypatch.setattr(os.path, "ismount", lambda path: str(path) == str(a))
+    fake_mount.respond([], stderr="busy", returncode=32)
+    podman.flex_mount_cleanup("c1", [{"name": "a", "source": "/a", "read_only": False}])
+    assert len(fake_mount.calls()) == 1

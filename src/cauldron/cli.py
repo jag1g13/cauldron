@@ -4,7 +4,16 @@ import sys
 
 import click
 
-from cauldron import backend, config, devcontainers, podman_remote, project, ssh, vscode
+from cauldron import (
+    backend,
+    config,
+    devcontainers,
+    flexmounts,
+    podman_remote,
+    project,
+    ssh,
+    vscode,
+)
 
 
 def _read_data_file(name):
@@ -286,6 +295,52 @@ def _recover_template_base(result, base_image, project_dir):
     return None
 
 
+def _flex_warn(message):
+    """Report a flex-mount problem as a warning, not an abort."""
+    click.echo(f"Warning: {message}", err=True)
+
+
+def _setup_flex_mounts(container, cfg):
+    """Resolve the flex-mount context for a project start.
+
+    Returns the active backend module when flex mounts are enabled and
+    supported (the layout is created and pre-start reapply is dispatched),
+    or None when the feature does not apply. An enabled-but-unsupported
+    backend warns and continues without flex mounts.
+    """
+    if not config.flex_mounts(cfg):
+        return None
+    rt = backend.active()
+    if not flexmounts.flex_supported(rt):
+        click.echo(
+            "Flex mounts are not supported on this platform/backend; "
+            "ignoring flex_mounts.",
+            err=True,
+        )
+        return None
+
+    flexmounts.ensure_layout(container)
+    if flexmounts.flex_reapply_at(rt) == "pre-start":
+        flexmounts.reapply(container, warn=_flex_warn)
+    return rt
+
+
+def _flex_post_start(container, rt):
+    """Dispatch the post-start reapply for a container just started."""
+    if rt is not None and flexmounts.flex_reapply_at(rt) == "post-start":
+        flexmounts.reapply(container, warn=_flex_warn)
+
+
+def _flex_refuse_if_unsupported():
+    """Raise a clean CLI error when the active backend has no flex support."""
+    rt = backend.active()
+    if not flexmounts.flex_supported(rt):
+        raise click.ClickException(
+            "Flex mounts are not supported on this platform/backend."
+        )
+    return rt
+
+
 def _start_project_container(container, build=False, no_build=False, restart=False):
     """Ensure the project's container exists and is running.
 
@@ -312,6 +367,8 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
     podman_socket = config.container_podman_socket(cfg)
     build_network = config.container_build_network(cfg)
     has_entrypoint = "entrypoint" in scripts
+
+    flex_rt = _setup_flex_mounts(container, cfg)
 
     if backend.active().container_exists(container):
         if restart:
@@ -341,6 +398,7 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
                         f"Container {container} did not restart."
                     )
                 _ensure_runtime_dir(container, uid, gid)
+                _flex_post_start(container, flex_rt)
                 if not _run_lifecycle_hook(container, "post_start", scripts):
                     raise click.ClickException(
                         f"post_start script failed for {container}."
@@ -361,6 +419,7 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
             if not backend.active().container_running(container):
                 raise click.ClickException(f"Container {container} did not start.")
             _ensure_runtime_dir(container, uid, gid)
+            _flex_post_start(container, flex_rt)
             if not _run_lifecycle_hook(container, "post_start", scripts):
                 raise click.ClickException(f"post_start script failed for {container}.")
             click.echo(f"Container {container} is running.")
@@ -461,6 +520,10 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
             mounts = config.container_mounts(cfg)
     else:
         mounts = config.container_mounts(cfg)
+    if flex_rt is not None:
+        root_mounts = getattr(flex_rt, "flex_root_mounts", None)
+        if root_mounts is not None:
+            mounts = root_mounts(container) + mounts
     # The env is always the requested project's own config. When nested, its
     # host-resource values (e.g. $SSH_AUTH_SOCK) already resolve to the real
     # host paths inherited from the parent, and the target image's defaults
@@ -493,6 +556,7 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
         raise click.ClickException(f"Container {container} did not start.")
 
     _ensure_runtime_dir(container, uid, gid)
+    _flex_post_start(container, flex_rt)
     if not _run_lifecycle_hook(container, "post_start", scripts):
         raise click.ClickException(f"post_start script failed for {container}.")
 
@@ -561,7 +625,107 @@ def rm(name, force):
     if not backend.active().remove_container(container, force=force):
         raise click.ClickException(f"Failed to remove container {container}.")
 
+    flexmounts.cleanup(container, warn=_flex_warn)
+
     click.echo(f"Container {container} removed.")
+
+
+@cli.command()
+@click.argument("source")
+@click.option("--read-only", is_flag=True, help="Mount under the read-only flex root.")
+@click.option("--name", help="Container name (default: cauldron-<project-dir-name>).")
+def mount(source, read_only, name):
+    """Export a host directory into the project's flex mount roots.
+
+    The directory appears at /home/cauldron/mounts/rw/<name> (or ro/ with
+    --read-only) inside the target. With a running target the export is
+    applied live; where the transport cannot hot-mount (for example a
+    stopped smolvm machine) the entry is recorded and deferred to the next
+    `cauldron up`.
+    """
+    container = project.container_name(override=name)
+    cfg = config.load_config(project.project_dir())
+    if not config.flex_mounts(cfg):
+        raise click.ClickException(
+            "Flex mounts are not enabled; set [container] flex_mounts = true."
+        )
+    _flex_refuse_if_unsupported()
+
+    try:
+        entry, outcome = flexmounts.add_mount(container, source, read_only=read_only)
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    target = flexmounts.entry_target(entry["name"], entry["read_only"])
+    if outcome == flexmounts.DEFERRED:
+        click.echo(
+            f"Recorded {entry['source']} at {target}; deferred to the next cauldron up."
+        )
+    else:
+        click.echo(f"Mounted {entry['source']} at {target}.")
+
+
+@cli.command()
+@click.argument("mount_name")
+@click.option(
+    "--read-only",
+    "read_only",
+    flag_value=True,
+    default=None,
+    help="Only look in the read-only flex root.",
+)
+@click.option(
+    "--rw",
+    "read_only",
+    flag_value=False,
+    help="Only look in the read-write flex root.",
+)
+@click.option("--name", help="Container name (default: cauldron-<project-dir-name>).")
+def umount(mount_name, read_only, name):
+    """Remove a flex mount from a container.
+
+    The backend unmount happens first (no-op when the target is not
+    running, since nothing is attached), then the manifest entry is
+    dropped.
+    """
+    container = project.container_name(override=name)
+    _flex_refuse_if_unsupported()
+    try:
+        entry = flexmounts.remove_mount(container, mount_name, read_only=read_only)
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    mode = "ro" if entry["read_only"] else "rw"
+    click.echo(f"Unmounted {entry['name']} ({mode}) from {container}.")
+
+
+@cli.command()
+@click.option("--name", help="Container name (default: cauldron-<project-dir-name>).")
+def mounts(name):
+    """List a container's flex mounts."""
+    container = project.container_name(override=name)
+    try:
+        entries = flexmounts.list_mounts(container)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if not entries:
+        click.echo("No flex mounts.")
+        return
+
+    name_width = max(len(e["name"]) for e in entries)
+    source_width = max(len(e["source"]) for e in entries)
+    for entry in entries:
+        mode = "ro" if entry["read_only"] else "rw"
+        status = "active" if entry["active"] else "inactive"
+        reason = "" if entry["active"] else entry.get("reason", "")
+        click.echo(
+            f"{entry['name']:<{name_width}}  "
+            f"{mode:<2}  "
+            f"{status:<8}  "
+            f"{entry['source']:<{source_width}}  "
+            f"{reason}"
+        )
 
 
 @cli.command()

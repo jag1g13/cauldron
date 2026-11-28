@@ -9,7 +9,9 @@ Cauldron is a developer-friendly command-line tool for creating containerised de
 - Custom Dockerfiles layered on top of the configured base image via the `CAULDRON_BASE` build argument.
 - Environment variable customisation via `~/.config/cauldron/cauldron.toml` or `.cauldron/cauldron.toml`.
 - Additional mounts, port forwards, and known-hosts entries declared in the config file.
+- Optional flex mounts for adding host directories to a running container without recreating it (Linux only).
 - Commands for checking dependencies, initialising projects, starting/restarting, stopping, removing, listing, executing into, and opening VSCode via Remote-SSH in containers.
+- Opt-in flex mounts: export host directories into a running environment at `/home/cauldron/mounts/{rw,ro}/<name>` without recreating it.
 
 ## Quick start
 
@@ -167,6 +169,61 @@ mounts = [
 
 Project mounts override global mounts when they share the same `target`. If SELinux is enabled on the host and a mount does not include the `z` or `Z` option, Cauldron warns you so you can add it.
 
+### Flex mounts
+
+Configured mounts are fixed at container creation. Flex mounts let a **running**
+project see new host directories without being recreated. They are opt-in:
+
+```toml
+[container]
+flex_mounts = true
+```
+
+```bash
+cauldron mount ~/projects/my-tool            # -> /home/cauldron/mounts/rw/my-tool
+cauldron mount ~/secrets --read-only         # -> /home/cauldron/mounts/ro/secrets
+cauldron mounts                              # name, mode, live state, reason
+cauldron umount my-tool
+```
+
+The export name is the source directory's basename. Entries are recorded per
+container in `~/.local/share/cauldron/flex-mounts/<container>/mounts.toml`,
+re-applied by `cauldron up`, and torn down by `cauldron rm`. The mechanism
+differs per backend but the contract above does not:
+
+- **Podman** (Linux only): host `mount --bind` under per-container roots that
+  are mounted into the container with `slave` propagation. Adds use `sudo`
+  unless Cauldron already runs as root.
+- **smolvm**: smolvm's native `machine mount` (unprivileged and live while the
+  machine runs). Machine mounts drop when the machine stops, so `up` re-applies
+  them; `mount`/`umount` against a stopped machine record the entry and defer
+  to the next `cauldron up`.
+
+On a platform or backend without support (for example Podman on macOS) `up`
+warns and continues, and `mount`/`umount` refuse. The toggle takes effect when
+the container is next (re)created. **Security:** flex mounts extend host access
+to the project — they are access-granting, not isolation (see
+[docs/security.md](docs/security.md)).
+
+### Flex mounts
+
+Flex mounts let a running container see new host directories without being recreated. Enable them with a toggle:
+
+```toml
+[container]
+flex_mounts = true
+```
+
+Cauldron creates a read/write and a read-only root on the host and bind-mounts them into the container at `/home/cauldron/mounts/rw` and `/home/cauldron/mounts/ro` using slave mount propagation (Linux only). Add a directory live with:
+
+```bash
+cauldron mount ~/projects/my-tool
+```
+
+It then appears at `/home/cauldron/mounts/rw/my-tool`. Use `--read-only` to place it under `ro/`. Remove it with `cauldron umount my-tool`, and list recorded mounts with `cauldron mounts`. Recorded mounts are re-applied on `cauldron up`, and cleaned up on `cauldron rm`.
+
+The host layout lives under `~/.local/share/cauldron/flex-mounts/<container>/` (or `$XDG_DATA_HOME/cauldron/flex-mounts/<container>/`). Adding a mount requires host permission to create a bind mount, so Cauldron invokes `sudo` unless it is already running as root. Mount propagation also requires the host mount containing the flex root to be shared; most systemd hosts already are.
+
 ### Ports
 
 Use the `[container]` table to publish ports from the container to the host.
@@ -268,6 +325,7 @@ when a real `smolvm` is on `PATH` and `/dev/kvm` is writable by this user
 - [Architecture and design](docs/spec/overview.md)
 - [CLI reference](docs/spec/cli.md)
 - [Configuration reference](docs/spec/config.md)
+- [Security](docs/security.md)
 - [Nested Cauldron: smolvm inside Podman](docs/nested-cauldron.md)
 
 ## Status

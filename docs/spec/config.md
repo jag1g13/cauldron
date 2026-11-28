@@ -158,6 +158,24 @@ When SELinux is installed and enabled on the host, Cauldron warns if a mount's o
 
 Under the smolvm backend, mounts are classified by their source path, because smolvm's virtiofs share only accepts directories: Unix sockets (e.g. `$SSH_AUTH_SOCK`) are passed with `--mount-socket` (there is no read-only form, so `ro` is ignored), directories are shared with `-v` (honouring `ro`), and anything else (plain files, missing paths) is skipped with a warning.
 
+#### `flex_mounts`
+
+Enable dynamic flex mounts for the container. Defaults to `false`. This is a boolean and is merged like other `[container]` keys.
+
+```toml
+[container]
+flex_mounts = true
+```
+
+When enabled, `cauldron mount` / `umount` / `mounts` can export host directories into the running target at `/home/cauldron/mounts/rw/<name>` and `/home/cauldron/mounts/ro/<name>`, without recreating it. Recorded exports live in `~/.local/share/cauldron/flex-mounts/<container>/mounts.toml` (or under `$XDG_DATA_HOME` when set); `cauldron up` re-applies them and `cauldron rm` tears them down. See the [CLI reference](cli.md#mount).
+
+Transport per backend:
+
+- **podman** (Linux only): the two host roots under the container's flex directory are mounted into the container at creation with slave propagation (`rw,slave` / `ro,slave`), and exports are host `mount --bind` operations (run with `sudo` unless Cauldron already runs as root).
+- **smolvm**: exports use smolvm's native `machine mount` (unprivileged, live while the machine runs). Machine mounts drop when the machine stops, so every `cauldron up` re-applies the recorded entries; `mount`/`umount` against a stopped machine record (or forget) the entry and report it deferred to the next `up`.
+
+The toggle only takes effect when the container is (re)created (`cauldron up --build`), because the Podman flex roots are creation-time mounts. On a platform or backend without flex support (for example Podman on macOS) the toggle is accepted: `cauldron up` warns and continues without flex mounts, and `mount`/`umount` refuse. A malformed manifest is reported as an error when flex mounts are used, never silently dropped.
+
 #### `ports`
 
 Publish container ports to the host.
@@ -324,6 +342,7 @@ With the project config above, the effective configuration is:
 - A port must be a string. Non-string port entries raise an error when the config is loaded.
 - A device must be a string. Non-string device entries raise an error when the config is loaded.
 - A known-hosts entry must be a string in `hostname:ip` format. Entries without a colon raise an error when the config is loaded.
+- `flex_mounts` must be a boolean.
 - Overlapping mount targets, host ports, device paths, or known-hosts hostnames are allowed but produce a warning; the last defined value wins.
 - Invalid TOML continues to raise the same TOML parsing error as before.
 
