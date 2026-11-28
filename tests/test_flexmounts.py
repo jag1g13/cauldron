@@ -1,214 +1,409 @@
-import subprocess
-from unittest.mock import patch
+"""Tests for the transport-agnostic flex-mount shared layer.
+
+The backend surface is exercised through a recording fake backend module
+injected into ``cauldron.backend`` — no in-process mocking of external
+CLIs, no real mounts. Native transports have their own tests in
+``test_podman.py`` and ``test_smolvm.py``.
+"""
+
+import os
 
 import pytest
 
-from cauldron import flexmounts
+from cauldron import backend, flexmounts
 
 
-@pytest.fixture(autouse=True)
-def data_home(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    return tmp_path / "data"
+class FakeBackend:
+    """A recording stand-in for the backend flex-mount surface."""
+
+    FLEX_SUPPORTED = True
+    FLEX_REAPPLY_AT = "pre-start"
+
+    def __init__(self):
+        self.added = []
+        self.removed = []
+        self.reapplied = []
+        self.cleanups = []
+        self.running = True
+        self.live = {}
+        self.add_outcome = "applied"
+        self.add_error = None
+        self.remove_error = None
+
+    def flex_mount_add(self, container, name, source, read_only, target):
+        if self.add_error:
+            raise RuntimeError(self.add_error)
+        self.added.append((container, name, source, read_only, target))
+        return self.add_outcome
+
+    def flex_mount_remove(self, container, name, read_only, target):
+        if self.remove_error:
+            raise RuntimeError(self.remove_error)
+        self.removed.append((container, name, read_only, target))
+
+    def flex_mount_list(self, container, entries):
+        return {
+            flexmounts.entry_target(e["name"], e["read_only"]): self.live.get(
+                e["name"], False
+            )
+            for e in entries
+        }
+
+    def flex_mount_reapply(self, container, entries, warn):
+        self.reapplied.append([e["name"] for e in entries])
+
+    def flex_mount_cleanup(self, container, entries):
+        self.cleanups.append([e["name"] for e in entries])
+
+    def container_running(self, container):
+        return self.running
 
 
-def _ok():
-    return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+@pytest.fixture
+def fake_backend():
+    """Inject a FakeBackend as the active backend; return it."""
+    fake = FakeBackend()
+    backend._current = fake
+    return fake
 
 
-def _fail(stderr="boom"):
-    return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=stderr)
+@pytest.fixture
+def source_dir(tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    return source
 
 
-def test_flex_base_uses_xdg_data_home(data_home):
-    assert flexmounts.flex_base() == data_home / "cauldron" / "flex-mounts"
+def _mounts_dir(flex_home, container="c1"):
+    return flex_home / "cauldron" / "flex-mounts" / container
 
 
-def test_flex_base_falls_back_to_local_share(tmp_path, monkeypatch):
-    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
-    monkeypatch.setattr(flexmounts.pathlib.Path, "home", lambda: tmp_path)
-    assert (
-        flexmounts.flex_base()
-        == tmp_path / ".local" / "share" / "cauldron" / "flex-mounts"
-    )
+# ---------------------------------------------------------------------------
+# names, targets, layout
+# ---------------------------------------------------------------------------
 
 
-def test_root_dir_selects_rw_and_ro(data_home):
-    rw = flexmounts.root_dir("cauldron-hermes", False)
-    ro = flexmounts.root_dir("cauldron-hermes", True)
-    assert rw.name == "rw"
-    assert ro.name == "ro"
-    assert rw.parent == ro.parent
+def test_validate_name_accepts_plain_segment():
+    assert flexmounts.validate_name("my-dir") == "my-dir"
 
 
-def test_ensure_layout_creates_dirs_and_manifest(data_home):
-    flexmounts.ensure_layout("cauldron-hermes")
-    assert flexmounts.root_dir("cauldron-hermes", False).is_dir()
-    assert flexmounts.root_dir("cauldron-hermes", True).is_dir()
-    assert flexmounts.manifest_path("cauldron-hermes").is_file()
-
-
-@pytest.mark.parametrize("name", ["", ".", "..", "a/b", "../escape"])
-def test_validate_name_rejects_bad_names(name):
+@pytest.mark.parametrize("bad", ["", ".", "..", "a/b", None, 5])
+def test_validate_name_rejects_bad_segments(bad):
     with pytest.raises(ValueError):
-        flexmounts.validate_name(name)
+        flexmounts.validate_name(bad)
 
 
-def test_validate_name_accepts_single_segment():
-    assert flexmounts.validate_name("thunderbird-mcp") == "thunderbird-mcp"
+def test_entry_target_uses_two_root_layout():
+    assert flexmounts.entry_target("share", False) == "/home/cauldron/mounts/rw/share"
+    assert flexmounts.entry_target("share", True) == "/home/cauldron/mounts/ro/share"
 
 
-def test_manifest_round_trip(data_home):
+def test_ensure_layout_creates_roots_and_manifest(flex_home):
+    root = flexmounts.ensure_layout("c1")
+    assert (root / "rw").is_dir()
+    assert (root / "ro").is_dir()
+    assert (root / "mounts.toml").exists()
+
+
+# ---------------------------------------------------------------------------
+# manifest load/save and malformed handling
+# ---------------------------------------------------------------------------
+
+
+def test_manifest_round_trip(flex_home, source_dir):
     entries = [
-        {"name": "one", "source": "/host/one", "read_only": False},
-        {"name": "two", "source": "/host/two", "read_only": True},
+        {"name": "a", "source": str(source_dir / "a"), "read_only": False},
+        {"name": "b", "source": str(source_dir / "b"), "read_only": True},
     ]
-    flexmounts.save_manifest("c", entries)
-    assert flexmounts.load_manifest("c") == entries
+    flexmounts.save_manifest("c1", entries)
+    assert flexmounts.load_manifest("c1") == entries
 
 
-def test_load_manifest_missing_returns_empty(data_home):
-    assert flexmounts.load_manifest("nope") == []
+def test_load_manifest_missing_is_empty(flex_home):
+    assert flexmounts.load_manifest("nobody") == []
 
 
-def test_load_manifest_malformed_raises(data_home):
-    flexmounts.ensure_layout("c")
-    flexmounts.manifest_path("c").write_text("not = [valid")
-    with pytest.raises(ValueError):
-        flexmounts.load_manifest("c")
+@pytest.mark.parametrize(
+    "content, match",
+    [
+        ("not toml [[", "Invalid flex mount manifest"),
+        ("mount = 5", "'mount' must be a list"),
+        ('mount = ["x"]', "entries must be tables"),
+        ("[[mount]]\nname = 'a'\n", "missing key 'source'"),
+        ('[[mount]]\nname = "a"\nsource = "/a"\nread_only = "yes"\n', "boolean"),
+    ],
+)
+def test_malformed_manifest_raises(flex_home, content, match):
+    path = _mounts_dir(flex_home) / "mounts.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text(content)
+    with pytest.raises(ValueError, match=match):
+        flexmounts.load_manifest("c1")
 
 
-def test_container_mounts_uses_slave_propagation(data_home):
-    mounts = flexmounts.container_mounts("c")
-    assert mounts[0]["target"] == flexmounts.CONTAINER_RW
-    assert mounts[0]["options"] == "rw,slave"
-    assert mounts[1]["target"] == flexmounts.CONTAINER_RO
-    assert mounts[1]["options"] == "ro,slave"
+# ---------------------------------------------------------------------------
+# capability and reapply-point surface
+# ---------------------------------------------------------------------------
 
 
-def test_container_mounts_empty_when_unsupported(data_home):
-    with patch("cauldron.flexmounts.is_supported", return_value=False):
-        assert flexmounts.container_mounts("c") == []
-
-
-def test_add_mount_binds_and_records(data_home, tmp_path):
-    source = tmp_path / "project"
-    source.mkdir()
-    with patch("cauldron.flexmounts._run", return_value=_ok()) as mock_run:
-        entry = flexmounts.add_mount("c", source, read_only=False)
-
-    assert entry["name"] == "project"
-    assert entry["source"] == str(source)
-    assert entry["read_only"] is False
-    assert flexmounts.load_manifest("c") == [entry]
-    destination = flexmounts.root_dir("c", False) / "project"
-    assert destination.is_dir()
-    command = mock_run.call_args.args[0]
-    assert command[:2] == ["mount", "--bind"] or command[1:3] == ["mount", "--bind"]
-    assert str(source) in command and str(destination) in command
-
-
-def test_add_mount_rejects_missing_source(data_home, tmp_path):
-    with pytest.raises(FileNotFoundError):
-        flexmounts.add_mount("c", tmp_path / "missing")
-
-
-def test_add_mount_rejects_duplicate(data_home, tmp_path):
-    source = tmp_path / "project"
-    source.mkdir()
-    with patch("cauldron.flexmounts._run", return_value=_ok()):
-        flexmounts.add_mount("c", source)
-    with pytest.raises(ValueError):
-        flexmounts.add_mount("c", source)
-
-
-def test_add_mount_reports_bind_failure(data_home, tmp_path):
-    source = tmp_path / "project"
-    source.mkdir()
-    with patch("cauldron.flexmounts._run", return_value=_fail("permission denied")):
-        with pytest.raises(RuntimeError, match="permission denied"):
-            flexmounts.add_mount("c", source)
-    assert flexmounts.load_manifest("c") == []
-
-
-def test_remove_mount_unmounts_and_forgets(data_home, tmp_path):
-    source = tmp_path / "project"
-    source.mkdir()
-    with patch("cauldron.flexmounts._run", return_value=_ok()):
-        flexmounts.add_mount("c", source)
-
-    with patch("cauldron.flexmounts.is_mounted", return_value=True):
-        with patch("cauldron.flexmounts._run", return_value=_ok()) as mock_run:
-            entry = flexmounts.remove_mount("c", "project")
-
-    assert entry["name"] == "project"
-    assert flexmounts.load_manifest("c") == []
-    assert "umount" in mock_run.call_args.args[0]
-
-
-def test_remove_mount_missing_raises(data_home):
-    with pytest.raises(FileNotFoundError):
-        flexmounts.remove_mount("c", "nope")
-
-
-def test_list_mounts_reports_active(data_home, tmp_path):
-    source = tmp_path / "project"
-    source.mkdir()
-    with patch("cauldron.flexmounts._run", return_value=_ok()):
-        flexmounts.add_mount("c", source)
-
-    with patch("cauldron.flexmounts.is_mounted", return_value=True):
-        entries = flexmounts.list_mounts("c")
-    assert entries[0]["active"] is True
-
-
-def test_reapply_mounts_inactive_entries(data_home, tmp_path):
-    source = tmp_path / "project"
-    source.mkdir()
-    with patch("cauldron.flexmounts._run", return_value=_ok()):
-        flexmounts.add_mount("c", source)
-
-    with patch("cauldron.flexmounts.is_mounted", return_value=False):
-        with patch("cauldron.flexmounts._run", return_value=_ok()) as mock_run:
-            flexmounts.reapply("c", warn=lambda m: None)
-    assert any("mount" in call.args[0] for call in mock_run.call_args_list)
-
-
-def test_reapply_warns_when_source_missing(data_home, tmp_path):
-    source = tmp_path / "project"
-    source.mkdir()
-    with patch("cauldron.flexmounts._run", return_value=_ok()):
-        flexmounts.add_mount("c", source)
-    source.rmdir()
-
-    warnings = []
-    with patch("cauldron.flexmounts.is_mounted", return_value=False):
-        flexmounts.reapply("c", warn=warnings.append)
-    assert warnings and "missing" in warnings[0]
-
-
-def test_cleanup_unmounts_and_removes(data_home, tmp_path):
-    source = tmp_path / "project"
-    source.mkdir()
-    with patch("cauldron.flexmounts._run", return_value=_ok()):
-        flexmounts.add_mount("c", source)
-
-    with patch("cauldron.flexmounts.is_mounted", return_value=True):
-        with patch("cauldron.flexmounts._run", return_value=_ok()) as mock_run:
-            flexmounts.cleanup("c")
-
-    assert not flexmounts.flex_root("c").exists()
-    assert "umount" in mock_run.call_args.args[0]
-
-
-def test_propagation_parses_findmnt(data_home):
-    result = subprocess.CompletedProcess(
-        args=[], returncode=0, stdout="private\n", stderr=""
+def test_flex_supported_constant_probe_and_missing():
+    assert flexmounts.flex_supported(type("M", (), {"FLEX_SUPPORTED": True}))
+    assert not flexmounts.flex_supported(type("M", (), {"FLEX_SUPPORTED": False}))
+    assert flexmounts.flex_supported(
+        type("M", (), {"FLEX_SUPPORTED": staticmethod(lambda: True)})
     )
-    with patch("cauldron.flexmounts._run", return_value=result):
-        assert flexmounts.propagation("/x") == "private"
+    assert not flexmounts.flex_supported(type("M", (), {}))
 
 
-def test_propagation_returns_none_on_failure(data_home):
-    with patch("cauldron.flexmounts._run", return_value=_fail()):
-        assert flexmounts.propagation("/x") is None
+def test_flex_reapply_at_reads_and_defaults():
+    assert (
+        flexmounts.flex_reapply_at(type("M", (), {"FLEX_REAPPLY_AT": "post-start"}))
+        == "post-start"
+    )
+    assert flexmounts.flex_reapply_at(type("M", (), {})) == "pre-start"
+    assert (
+        flexmounts.flex_reapply_at(type("M", (), {"FLEX_REAPPLY_AT": "nonsense"}))
+        == "pre-start"
+    )
+
+
+# ---------------------------------------------------------------------------
+# add: apply-then-record, rollback, deferred, validation
+# ---------------------------------------------------------------------------
+
+
+def test_add_mount_applies_then_records(flex_home, fake_backend, source_dir):
+    entry, outcome = flexmounts.add_mount("c1", source_dir)
+    assert outcome == "applied"
+    assert entry == {"name": "data", "source": str(source_dir), "read_only": False}
+    assert fake_backend.added == [
+        ("c1", "data", str(source_dir), False, "/home/cauldron/mounts/rw/data")
+    ]
+    assert flexmounts.load_manifest("c1") == [entry]
+
+
+def test_add_mount_deferred_is_recorded_and_reported(
+    flex_home, fake_backend, source_dir
+):
+    fake_backend.add_outcome = "deferred"
+    entry, outcome = flexmounts.add_mount("c1", source_dir, read_only=True)
+    assert outcome == "deferred"
+    assert len(flexmounts.load_manifest("c1")) == 1
+
+
+def test_add_mount_rollback_when_manifest_write_fails(
+    flex_home, fake_backend, source_dir, monkeypatch
+):
+    def boom(container, entries):
+        raise OSError("disk on fire")
+
+    monkeypatch.setattr(flexmounts, "save_manifest", boom)
+    with pytest.raises(RuntimeError, match="Failed to record"):
+        flexmounts.add_mount("c1", source_dir)
+    # the live application was reversed, and nothing was recorded
+    assert fake_backend.removed == [
+        ("c1", "data", False, "/home/cauldron/mounts/rw/data")
+    ]
+    assert flexmounts.load_manifest("c1") == []
+
+
+def test_add_mount_no_rollback_when_application_was_deferred(
+    flex_home, fake_backend, source_dir, monkeypatch
+):
+    fake_backend.add_outcome = "deferred"
+    monkeypatch.setattr(
+        flexmounts, "save_manifest", lambda *a, **k: (_ for _ in ()).throw(OSError)
+    )
+    with pytest.raises(RuntimeError, match="Failed to record"):
+        flexmounts.add_mount("c1", source_dir)
+    assert fake_backend.removed == []
+
+
+def test_add_mount_backend_failure_records_nothing(flex_home, fake_backend, source_dir):
+    fake_backend.add_error = "mount exploded"
+    with pytest.raises(RuntimeError, match="mount exploded"):
+        flexmounts.add_mount("c1", source_dir)
+    assert flexmounts.load_manifest("c1") == []
+
+
+def test_add_mount_rejects_missing_source(flex_home, fake_backend, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        flexmounts.add_mount("c1", tmp_path / "nope")
+    assert fake_backend.added == []
+
+
+def test_add_mount_rejects_duplicate_within_mode_root(
+    flex_home, fake_backend, source_dir
+):
+    flexmounts.add_mount("c1", source_dir)
+    with pytest.raises(ValueError, match="already exists in the rw root"):
+        flexmounts.add_mount("c1", source_dir)
+    # the same name may exist in the other root
+    entry, _ = flexmounts.add_mount("c1", source_dir, read_only=True)
+    assert entry["read_only"] is True
+    names = [(e["name"], e["read_only"]) for e in flexmounts.load_manifest("c1")]
+    assert names == [("data", False), ("data", True)]
+
+
+# ---------------------------------------------------------------------------
+# remove
+# ---------------------------------------------------------------------------
+
+
+def test_remove_mount_unmounts_then_forgets(flex_home, fake_backend, source_dir):
+    flexmounts.add_mount("c1", source_dir)
+    entry = flexmounts.remove_mount("c1", "data")
+    assert entry["name"] == "data"
+    assert fake_backend.removed == [
+        ("c1", "data", False, "/home/cauldron/mounts/rw/data")
+    ]
+    assert flexmounts.load_manifest("c1") == []
+
+
+def test_remove_unknown_entry_raises(flex_home, fake_backend):
+    with pytest.raises(FileNotFoundError):
+        flexmounts.remove_mount("c1", "ghost")
+
+
+def test_remove_ambiguous_name_requires_mode(flex_home, fake_backend, source_dir):
+    flexmounts.add_mount("c1", source_dir)
+    flexmounts.add_mount("c1", source_dir, read_only=True)
+    with pytest.raises(ValueError, match="both"):
+        flexmounts.remove_mount("c1", "data")
+    # selecting a mode works and leaves the other
+    flexmounts.remove_mount("c1", "data", read_only=True)
+    assert [e["read_only"] for e in flexmounts.load_manifest("c1")] == [False]
+
+
+def test_remove_backend_failure_keeps_entry(flex_home, fake_backend, source_dir):
+    flexmounts.add_mount("c1", source_dir)
+    fake_backend.remove_error = "busy"
+    with pytest.raises(RuntimeError, match="busy"):
+        flexmounts.remove_mount("c1", "data")
+    assert len(flexmounts.load_manifest("c1")) == 1
+
+
+# ---------------------------------------------------------------------------
+# list: merging manifest with live state and reasons
+# ---------------------------------------------------------------------------
+
+
+def _rows(rows):
+    return [(r["name"], r["active"], r["reason"]) for r in rows]
+
+
+def test_list_empty(flex_home, fake_backend):
+    assert flexmounts.list_mounts("c1") == []
+
+
+def test_list_active_and_inactive(flex_home, fake_backend, source_dir):
+    flexmounts.add_mount("c1", source_dir)
+    assert _rows(flexmounts.list_mounts("c1")) == [("data", False, "not mounted")]
+    fake_backend.live = {"data": True}
+    assert _rows(flexmounts.list_mounts("c1")) == [("data", True, "")]
+
+
+def test_list_reason_target_stopped(flex_home, fake_backend, source_dir):
+    flexmounts.add_mount("c1", source_dir)
+    fake_backend.running = False
+    fake_backend.live = {"data": True}  # ignored while stopped
+    assert _rows(flexmounts.list_mounts("c1")) == [("data", False, "target stopped")]
+
+
+def test_list_reason_source_missing(flex_home, fake_backend, source_dir):
+    flexmounts.add_mount("c1", source_dir)
+    fake_backend.live = {"data": True}
+    os.rmdir(source_dir)
+    assert _rows(flexmounts.list_mounts("c1")) == [("data", False, "source missing")]
+
+
+def test_list_reason_transport_unavailable(flex_home, source_dir):
+    backend._current = type("M", (), {"FLEX_SUPPORTED": False})()
+    # record an entry without a working backend (write the manifest directly)
+    flexmounts.save_manifest(
+        "c1", [{"name": "data", "source": str(source_dir), "read_only": False}]
+    )
+    assert _rows(flexmounts.list_mounts("c1")) == [
+        ("data", False, "transport unavailable")
+    ]
+
+
+def test_list_rows_carry_target(flex_home, fake_backend, source_dir):
+    flexmounts.add_mount("c1", source_dir, read_only=True)
+    row = flexmounts.list_mounts("c1")[0]
+    assert row["target"] == "/home/cauldron/mounts/ro/data"
+
+
+# ---------------------------------------------------------------------------
+# reapply and cleanup dispatch
+# ---------------------------------------------------------------------------
+
+
+def test_reapply_dispatches_entries_with_warn(flex_home, fake_backend, source_dir):
+    flexmounts.add_mount("c1", source_dir)
+    warnings = []
+    flexmounts.reapply("c1", warn=warnings.append)
+    assert fake_backend.reapplied == [["data"]]
+    assert warnings == []
+
+
+def test_reapply_warns_on_malformed_manifest(flex_home, fake_backend):
+    path = _mounts_dir(flex_home) / "mounts.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text("garbage [[")
+    warnings = []
+    flexmounts.reapply("c1", warn=warnings.append)
+    assert any("Invalid flex mount manifest" in w for w in warnings)
+    assert fake_backend.reapplied == []
+
+
+def test_reapply_no_entries_skips_backend(flex_home, fake_backend):
+    flexmounts.ensure_layout("c1")
+    flexmounts.reapply("c1", warn=lambda m: pytest.fail(m))
+    assert fake_backend.reapplied == []
+
+
+def test_reapply_backend_exception_becomes_warning(flex_home, source_dir):
+    class Boom(FakeBackend):
+        def flex_mount_reapply(self, container, entries, warn):
+            raise RuntimeError("transport down")
+
+    fake = Boom()
+    backend._current = fake
+    flexmounts.save_manifest(
+        "c1", [{"name": "data", "source": str(source_dir), "read_only": False}]
+    )
+    warnings = []
+    flexmounts.reapply("c1", warn=warnings.append)
+    assert any("transport down" in w for w in warnings)
+
+
+def test_cleanup_calls_backend_and_removes_dir(flex_home, fake_backend, source_dir):
+    flexmounts.add_mount("c1", source_dir)
+    root = _mounts_dir(flex_home)
+    assert root.exists()
+    flexmounts.cleanup("c1", warn=lambda m: pytest.fail(m))
+    assert fake_backend.cleanups == [["data"]]
+    assert not root.exists()
+
+
+def test_cleanup_tolerates_malformed_manifest_and_backend_errors(flex_home, source_dir):
+    class Boom(FakeBackend):
+        def flex_mount_cleanup(self, container, entries):
+            raise RuntimeError("nope")
+
+    fake = Boom()
+    backend._current = fake
+    path = _mounts_dir(flex_home) / "mounts.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text("garbage [[")
+    warnings = []
+    flexmounts.cleanup("c1", warn=warnings.append)
+    assert not _mounts_dir(flex_home).exists()
+    assert any("Invalid flex mount manifest" in w for w in warnings)
+    assert fake.cleanups == []
+
+
+def test_cleanup_missing_flex_dir_is_noop(flex_home, fake_backend):
+    flexmounts.cleanup("nobody")
+    assert fake_backend.cleanups == []

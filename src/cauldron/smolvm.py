@@ -27,7 +27,7 @@ import tempfile
 import threading
 import warnings
 
-from cauldron import imagebuild
+from cauldron import flexmounts, imagebuild
 from cauldron.project import DEFAULT_CONTAINER_PREFIX
 
 BASE_IMAGE = "docker.io/library/debian:trixie-slim"
@@ -812,6 +812,134 @@ def find_port_owner(host_port):
     port-conflict hint still works from the start error's own message.
     """
     return []
+
+
+# --------------------------------------------------------------------------
+# Flex mounts (native transport: smolvm `machine mount`)
+# --------------------------------------------------------------------------
+
+FLEX_REAPPLY_AT = "post-start"
+
+
+def _flex_supported():
+    """Return True if this smolvm provides the ``machine mount`` subcommand."""
+    if shutil.which(_smolvm_bin()) is None:
+        return False
+    return _smolvm(["machine", "mount", "add", "--help"], quiet=True).returncode == 0
+
+
+FLEX_SUPPORTED = _flex_supported
+
+
+def _flex_volume(source, target, read_only):
+    """Format the ``machine mount add --volume`` spec for an export."""
+    return f"{source}:{target}" + (":ro" if read_only else "")
+
+
+def flex_mount_add(container, name, source, read_only, target):
+    """Hot-mount ``source`` at the guest ``target`` of a running machine.
+
+    Returns ``"applied"`` when the mount went live, or ``"deferred"`` when
+    the machine is stopped (``machine mount add`` refuses a stopped
+    machine; the manifest entry lands at the next ``cauldron up``).
+    """
+    if not container_running(container):
+        return "deferred"
+    result = _smolvm(
+        [
+            "machine",
+            "mount",
+            "add",
+            "--name",
+            container,
+            "--volume",
+            _flex_volume(source, target, read_only),
+        ]
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Failed to mount {source} at {target}: {(result.stderr or '').strip()}"
+        )
+    return "applied"
+
+
+def flex_mount_remove(container, name, read_only, target):
+    """Unmount ``target`` from a running machine.
+
+    A stopped machine reports the mount as not attached (mounts drop at
+    machine stop), so there is nothing to reverse and the shared layer can
+    simply forget the entry.
+    """
+    if not container_running(container):
+        return None
+    result = _smolvm(
+        ["machine", "mount", "remove", "--name", container, "--target", target]
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Failed to unmount {target}: {(result.stderr or '').strip()}"
+        )
+    return None
+
+
+def flex_mount_list(container, entries):
+    """Return ``{guest_target: active}`` from ``machine mount ls --json``.
+
+    An entry is active when the live mount table lists its guest target
+    with the matching read-only mode (shape recorded by spike S1:
+    ``{"share", "source", "target", "readOnly"}``).
+    """
+    result = _smolvm(
+        ["machine", "mount", "ls", "--name", container, "--json"], quiet=True
+    )
+    attached = []
+    if result.returncode == 0:
+        try:
+            data = json.loads(result.stdout or "[]")
+        except json.JSONDecodeError:
+            data = []
+        if isinstance(data, dict):
+            data = [data]
+        if isinstance(data, list):
+            attached = [m for m in data if isinstance(m, dict)]
+    return {
+        flexmounts.entry_target(e["name"], e["read_only"]): any(
+            m.get("target") == flexmounts.entry_target(e["name"], e["read_only"])
+            and bool(m.get("readOnly", False)) == bool(e["read_only"])
+            for m in attached
+        )
+        for e in entries
+    }
+
+
+def flex_mount_reapply(container, entries, warn):
+    """Re-attach all recorded exports to a running machine.
+
+    Machine mounts drop at machine stop, so ``cauldron up`` re-applies
+    every entry post-start. Warns (never raises) per entry.
+    """
+    if not container_running(container):
+        return
+    for entry in entries:
+        target = flexmounts.entry_target(entry["name"], entry["read_only"])
+        try:
+            flex_mount_add(
+                container, entry["name"], entry["source"], entry["read_only"], target
+            )
+        except RuntimeError as exc:
+            warn(f"Failed to re-apply flex mount {entry['name']!r}: {exc}")
+
+
+def flex_mount_cleanup(container, entries):
+    """Best-effort unmount of all recorded exports from a running machine."""
+    if not container_running(container):
+        return
+    for entry in entries:
+        target = flexmounts.entry_target(entry["name"], entry["read_only"])
+        try:
+            flex_mount_remove(container, entry["name"], entry["read_only"], target)
+        except RuntimeError:
+            pass
 
 
 # --------------------------------------------------------------------------

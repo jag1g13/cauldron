@@ -7,6 +7,7 @@ used inside a cauldron. Tests skip cleanly when no service is reachable.
 """
 
 import json
+import os
 import pathlib
 import sys
 import uuid
@@ -18,6 +19,7 @@ from cauldron import backend, config, podman, project, ssh
 
 FAKE_PODMAN = pathlib.Path(__file__).parent / "fake_podman.py"
 FAKE_SMOLVM = pathlib.Path(__file__).parent / "fake_smolvm.py"
+FAKE_MOUNT = pathlib.Path(__file__).parent / "fake_mount.py"
 BUSYBOX_IMAGE = "docker.io/library/busybox:1.37.0"
 
 
@@ -203,6 +205,40 @@ def fake_podman(tmp_path, monkeypatch):
     # nested code path. Nested tests set running_in_remote explicitly.
     monkeypatch.delenv("CONTAINER_HOST", raising=False)
     return FakeRuntime(log, responses)
+
+
+@pytest.fixture
+def fake_mount(tmp_path, monkeypatch):
+    """Point mount/umount at a shared recording fake and return its handle.
+
+    Also fakes a root euid so the flex helpers invoke the binaries directly
+    (the sudo-prefixed forms are asserted at argv-builder level instead).
+    """
+    log = tmp_path / "mount.log"
+    responses = tmp_path / "mount-responses.json"
+    state = tmp_path / "mount.state"
+    mounts = {}
+    for name in ("mount", "umount"):
+        binary = tmp_path / name
+        binary.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{FAKE_MOUNT}" {name} "$@"\n'
+        )
+        binary.chmod(0o755)
+        mounts[name] = binary
+    monkeypatch.setenv("CAULDRON_MOUNT_PATH", str(mounts["mount"]))
+    monkeypatch.setenv("CAULDRON_UMOUNT_PATH", str(mounts["umount"]))
+    monkeypatch.setenv("FAKE_MOUNT_LOG", str(log))
+    monkeypatch.setenv("FAKE_MOUNT_RESPONSES", str(responses))
+    monkeypatch.setenv("FAKE_MOUNT_STATE", str(state))
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    return FakeRuntime(log, responses)
+
+
+@pytest.fixture
+def flex_home(tmp_path, monkeypatch):
+    """Isolate flex-mount host state (manifest and roots) under tmp_path."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    return tmp_path / "xdg-data"
 
 
 @pytest.fixture

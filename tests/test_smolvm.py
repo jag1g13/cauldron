@@ -849,3 +849,243 @@ def test_ssh_proxy_command_quotes_unsafe_name(fake_smolvm):
 def test_host_builder_prefers_configured_podman_path(monkeypatch):
     monkeypatch.setenv("CAULDRON_PODMAN_PATH", "/usr/local/bin/cauldron-podman")
     assert smolvm._host_builder() == "/usr/local/bin/cauldron-podman"
+
+
+# ---------------------------------------------------------------------------
+# Flex mounts: native transport (smolvm `machine mount`)
+# ---------------------------------------------------------------------------
+
+
+def _machine_state(fake, name="c1", state="running"):
+    fake.respond(["machine", "ls", "--json"], stdout=_ls_json(_machine(name, state)))
+
+
+def _mount_ls_json(*mounts):
+    return json.dumps(list(mounts))
+
+
+def _live(source, target, read_only=False):
+    return {
+        "share": "m1",
+        "source": source,
+        "target": target,
+        "readOnly": read_only,
+    }
+
+
+def _invocations(fake, prefix):
+    return [c for c in fake.calls() if c[: len(prefix)] == list(prefix)]
+
+
+def test_smolvm_flex_reapply_at_is_post_start():
+    assert smolvm.FLEX_REAPPLY_AT == "post-start"
+
+
+def test_smolvm_flex_supported_probe(fake_smolvm):
+    assert smolvm._flex_supported() is True
+
+
+def test_smolvm_flex_supported_false_when_subcommand_missing(fake_smolvm):
+    fake_smolvm.respond(["machine", "mount", "add", "--help"], returncode=1)
+    assert smolvm._flex_supported() is False
+
+
+def test_smolvm_flex_supported_false_when_binary_missing(monkeypatch):
+    monkeypatch.setenv("CAULDRON_SMOLVM_PATH", "/nonexistent/smolvm")
+    assert smolvm._flex_supported() is False
+
+
+def test_flex_mount_add_running_builds_volume_invocation(fake_smolvm):
+    _machine_state(fake_smolvm)
+    outcome = smolvm.flex_mount_add(
+        "c1", "data", "/host/data", False, "/home/cauldron/mounts/rw/data"
+    )
+    assert outcome == "applied"
+    assert _invocations(fake_smolvm, ["machine", "mount", "add"]) == [
+        [
+            "machine",
+            "mount",
+            "add",
+            "--name",
+            "c1",
+            "--volume",
+            "/host/data:/home/cauldron/mounts/rw/data",
+        ]
+    ]
+
+
+def test_flex_mount_add_read_only_appends_ro(fake_smolvm):
+    _machine_state(fake_smolvm)
+    smolvm.flex_mount_add(
+        "c1", "data", "/host/data", True, "/home/cauldron/mounts/ro/data"
+    )
+    call = _invocations(fake_smolvm, ["machine", "mount", "add"])[0]
+    assert call[-1] == "/host/data:/home/cauldron/mounts/ro/data:ro"
+
+
+def test_flex_mount_add_deferred_when_stopped(fake_smolvm):
+    _machine_state(fake_smolvm, state="stopped")
+    outcome = smolvm.flex_mount_add(
+        "c1", "data", "/host/data", False, "/home/cauldron/mounts/rw/data"
+    )
+    assert outcome == "deferred"
+    assert _invocations(fake_smolvm, ["machine", "mount", "add"]) == []
+
+
+def test_flex_mount_add_failure_raises(fake_smolvm):
+    _machine_state(fake_smolvm)
+    fake_smolvm.respond(
+        ["machine", "mount", "add"], stderr="attach failed", returncode=1
+    )
+    with pytest.raises(RuntimeError, match="attach failed"):
+        smolvm.flex_mount_add(
+            "c1", "data", "/host/data", False, "/home/cauldron/mounts/rw/data"
+        )
+
+
+def test_flex_mount_remove_running_builds_target_invocation(fake_smolvm):
+    _machine_state(fake_smolvm)
+    smolvm.flex_mount_remove("c1", "data", False, "/home/cauldron/mounts/rw/data")
+    assert _invocations(fake_smolvm, ["machine", "mount", "remove"]) == [
+        [
+            "machine",
+            "mount",
+            "remove",
+            "--name",
+            "c1",
+            "--target",
+            "/home/cauldron/mounts/rw/data",
+        ]
+    ]
+
+
+def test_flex_mount_remove_stopped_is_noop(fake_smolvm):
+    _machine_state(fake_smolvm, state="stopped")
+    assert (
+        smolvm.flex_mount_remove("c1", "data", False, "/home/cauldron/mounts/rw/data")
+        is None
+    )
+    assert _invocations(fake_smolvm, ["machine", "mount", "remove"]) == []
+
+
+def test_flex_mount_remove_failure_raises(fake_smolvm):
+    _machine_state(fake_smolvm)
+    fake_smolvm.respond(
+        ["machine", "mount", "remove"], stderr="nothing attached", returncode=1
+    )
+    with pytest.raises(RuntimeError, match="nothing attached"):
+        smolvm.flex_mount_remove("c1", "data", False, "/home/cauldron/mounts/rw/data")
+
+
+def test_flex_mount_list_matches_target_and_mode(fake_smolvm):
+    fake_smolvm.respond(
+        ["machine", "mount", "ls"],
+        stdout=_mount_ls_json(
+            _live("/host/a", "/home/cauldron/mounts/rw/a"),
+            _live("/host/b", "/home/cauldron/mounts/ro/b", read_only=True),
+        ),
+    )
+    entries = [
+        {"name": "a", "source": "/host/a", "read_only": False},
+        {"name": "b", "source": "/host/b", "read_only": True},
+        {"name": "c", "source": "/host/c", "read_only": False},
+    ]
+    assert smolvm.flex_mount_list("c1", entries) == {
+        "/home/cauldron/mounts/rw/a": True,
+        "/home/cauldron/mounts/ro/b": True,
+        "/home/cauldron/mounts/rw/c": False,
+    }
+
+
+def test_flex_mount_list_mode_mismatch_is_inactive(fake_smolvm):
+    # a live rw mount does not satisfy a recorded ro entry
+    fake_smolvm.respond(
+        ["machine", "mount", "ls"],
+        stdout=_mount_ls_json(_live("/host/a", "/home/cauldron/mounts/ro/a")),
+    )
+    entries = [{"name": "a", "source": "/host/a", "read_only": True}]
+    assert smolvm.flex_mount_list("c1", entries) == {
+        "/home/cauldron/mounts/ro/a": False
+    }
+
+
+def test_flex_mount_list_unreadable_ls_is_all_inactive(fake_smolvm):
+    fake_smolvm.respond(["machine", "mount", "ls"], returncode=1)
+    entries = [{"name": "a", "source": "/host/a", "read_only": False}]
+    assert smolvm.flex_mount_list("c1", entries) == {
+        "/home/cauldron/mounts/rw/a": False
+    }
+
+
+def test_flex_mount_reapply_stopped_makes_no_mount_calls(fake_smolvm):
+    _machine_state(fake_smolvm, state="stopped")
+    smolvm.flex_mount_reapply(
+        "c1",
+        [{"name": "a", "source": "/host/a", "read_only": False}],
+        warn=lambda m: pytest.fail(m),
+    )
+    assert _invocations(fake_smolvm, ["machine", "mount", "add"]) == []
+
+
+def test_flex_mount_reapply_running_adds_every_entry(fake_smolvm):
+    _machine_state(fake_smolvm)
+    smolvm.flex_mount_reapply(
+        "c1",
+        [
+            {"name": "a", "source": "/host/a", "read_only": False},
+            {"name": "b", "source": "/host/b", "read_only": True},
+        ],
+        warn=lambda m: pytest.fail(m),
+    )
+    adds = _invocations(fake_smolvm, ["machine", "mount", "add"])
+    assert [c[-1] for c in adds] == [
+        "/host/a:/home/cauldron/mounts/rw/a",
+        "/host/b:/home/cauldron/mounts/ro/b:ro",
+    ]
+
+
+def test_flex_mount_reapply_warns_without_raising(fake_smolvm):
+    _machine_state(fake_smolvm)
+    fake_smolvm.respond(
+        ["machine", "mount", "add"], stderr="attach failed", returncode=1
+    )
+    warnings = []
+    smolvm.flex_mount_reapply(
+        "c1",
+        [{"name": "a", "source": "/host/a", "read_only": False}],
+        warn=warnings.append,
+    )
+    assert any("Failed to re-apply flex mount 'a'" in w for w in warnings)
+
+
+def test_flex_mount_cleanup_running_removes_every_entry(fake_smolvm):
+    _machine_state(fake_smolvm)
+    smolvm.flex_mount_cleanup(
+        "c1",
+        [
+            {"name": "a", "source": "/host/a", "read_only": False},
+            {"name": "b", "source": "/host/b", "read_only": True},
+        ],
+    )
+    removes = _invocations(fake_smolvm, ["machine", "mount", "remove"])
+    assert [c[-1] for c in removes] == [
+        "/home/cauldron/mounts/rw/a",
+        "/home/cauldron/mounts/ro/b",
+    ]
+
+
+def test_flex_mount_cleanup_stopped_is_noop(fake_smolvm):
+    _machine_state(fake_smolvm, state="stopped")
+    smolvm.flex_mount_cleanup(
+        "c1", [{"name": "a", "source": "/host/a", "read_only": False}]
+    )
+    assert _invocations(fake_smolvm, ["machine", "mount", "remove"]) == []
+
+
+def test_flex_mount_cleanup_ignores_removal_errors(fake_smolvm):
+    _machine_state(fake_smolvm)
+    fake_smolvm.respond(["machine", "mount", "remove"], stderr="boom", returncode=1)
+    smolvm.flex_mount_cleanup(
+        "c1", [{"name": "a", "source": "/host/a", "read_only": False}]
+    )
+    assert len(_invocations(fake_smolvm, ["machine", "mount", "remove"])) == 1
