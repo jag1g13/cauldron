@@ -34,12 +34,12 @@ nested = true
 Passes smolvm's `--nested` on `machine create`, giving the guest its own
 `/dev/kvm` so it can run VMs itself (for example a Cauldron inside the
 machine using the smolvm backend). Off by default; the host must support
-nested KVM or smolvm fails the machine start cleanly. The guest's workload
-user is unprivileged and cannot open `/dev/kvm` until it is granted access,
-so do that after the machine starts, as root, with a command into the guest —
-for example `smolvm machine exec --name <machine> --user 0 -- sh -c
-'setfacl -m u:$(id -u cauldron):rw /dev/kvm'` (or `chmod`/group the node if
-the image lacks `setfacl`).
+nested KVM or smolvm fails the machine start cleanly. The guest's `/dev/kvm`
+is root-owned, so after every successful machine start Cauldron grants the
+workload user access with a root exec into the guest — `setfacl -m
+u:<uid>:rw /dev/kvm`, or `chmod 666` on images without `setfacl` — and warns
+with the manual remedy if the grant fails. Lifecycle scripts run as the
+workload user and could not perform this grant themselves.
 
 ### `[container]` — container runtime options
 

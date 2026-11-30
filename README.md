@@ -74,7 +74,10 @@ nested = true
 ```
 
 This passes smolvm's `--nested` on machine creation; the host must support
-nested KVM or smolvm fails the start cleanly.
+nested KVM or smolvm fails the start cleanly. Cauldron then grants the
+project user access to the guest's `/dev/kvm` automatically on every
+machine start (`setfacl`, or `chmod 666` where `setfacl` is unavailable),
+so nested VMs work from inside the guest without a manual root step.
 
 ### Base image
 

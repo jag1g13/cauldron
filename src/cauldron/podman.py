@@ -388,13 +388,19 @@ def run_container(
     return _run(args)
 
 
-def start_container(name):
-    """Start a stopped container. Returns the podman ``CompletedProcess``."""
+def start_container(name, nested=False):
+    """Start a stopped container. Returns the podman ``CompletedProcess``.
+
+    ``nested`` is accepted for backend-interface parity and ignored.
+    """
     return _run(["start", name])
 
 
-def restart_container(name):
-    """Restart a container. Returns the podman ``CompletedProcess``."""
+def restart_container(name, nested=False):
+    """Restart a container. Returns the podman ``CompletedProcess``.
+
+    ``nested`` is accepted for backend-interface parity and ignored.
+    """
     return _run(["restart", name])
 
 

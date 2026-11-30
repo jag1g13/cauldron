@@ -533,7 +533,8 @@ def run_container(
     ``image`` is the project image tag; it is resolved to its docker-save tar.
     ``devices``, ``network``, ``podman_socket`` and ``podman_client`` are
     Podman-specific and ignored. ``nested`` passes smolvm's ``--nested`` so
-    the guest can run its own VMs on its own /dev/kvm. Configured mounts are
+    the guest can run its own VMs on its own /dev/kvm, and after the start
+    grants the workload user access to the guest's /dev/kvm. Configured mounts are
     classified by their source path: Unix sockets go through
     ``--mount-socket``, directories through virtiofs ``-v`` (honouring
     ``ro``), and anything else (plain files, missing paths) is skipped with
@@ -606,15 +607,52 @@ def run_container(
         # recreate; remove the orphan so the next attempt starts clean.
         remove_container(name, force=True)
         return result
+    _grant_guest_kvm(name, nested)
     return result
 
 
-def start_container(name):
+def _grant_guest_kvm(name, nested):
+    """Give the workload user access to the machine's ``/dev/kvm``.
+
+    A nested machine's guest ``/dev/kvm`` is root-owned, so the unprivileged
+    workload user cannot run smolvm inside the guest until it is granted
+    access. Run once per boot as root after the machine starts; lifecycle
+    hooks run as the workload user and cannot do this themselves.
+    """
+    if not nested:
+        return
+    if not exec_check(name, ["test", "-e", KVM_DEVICE], user="0"):
+        # A nested-capable host should always expose it; absence is not an
+        # error for the machine itself, only for nested workloads.
+        warnings.warn(
+            f"Nested machine {name} has no {KVM_DEVICE} in the guest; "
+            "nested workloads will not be able to start VMs."
+        )
+        return
+    if exec_check(name, ["which", "setfacl"], user="0"):
+        grant = ["setfacl", "-m", f"u:{os.getuid()}:rw", KVM_DEVICE]
+    else:
+        # Images without the acl toolset fall back to open permissions; the
+        # machine's boundary is the VM, not the node mode.
+        grant = ["chmod", "666", KVM_DEVICE]
+    if not exec_check(name, grant, user="0"):
+        warnings.warn(
+            f"Could not grant the workload user access to {KVM_DEVICE} "
+            f"in machine {name}; nested workloads need it, e.g. "
+            f"`smolvm machine exec --name {name} --user 0 -- "
+            f"{shlex.join(grant)}`."
+        )
+
+
+def start_container(name, nested=False):
     """Start a stopped machine. Returns the ``CompletedProcess``."""
-    return _smolvm(["machine", "start", "--name", name])
+    result = _smolvm(["machine", "start", "--name", name])
+    if result.returncode == 0:
+        _grant_guest_kvm(name, nested)
+    return result
 
 
-def restart_container(name):
+def restart_container(name, nested=False):
     """Restart a machine. Returns the ``CompletedProcess``.
 
     A machine that is already stopped skips the stop (``machine stop`` rejects
@@ -625,7 +663,10 @@ def restart_container(name):
         stop = _smolvm(["machine", "stop", "--name", name])
         if stop.returncode != 0:
             return stop
-    return _smolvm(["machine", "start", "--name", name])
+    result = _smolvm(["machine", "start", "--name", name])
+    if result.returncode == 0:
+        _grant_guest_kvm(name, nested)
+    return result
 
 
 def stop_container(name):

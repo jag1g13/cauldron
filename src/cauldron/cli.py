@@ -387,7 +387,9 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
                 # Fall through to build and recreate the container.
             else:
                 click.echo(f"Restarting container {container}...")
-                result = backend.active().restart_container(container)
+                result = backend.active().restart_container(
+                    container, nested=config.backend_smolvm_nested(cfg)
+                )
                 if result.returncode != 0:
                     raise click.ClickException(
                         f"Failed to restart container {container}."
@@ -410,7 +412,9 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
                 _ensure_runtime_dir(container, uid, gid)
                 return
             click.echo(f"Starting existing container {container}...")
-            result = backend.active().start_container(container)
+            result = backend.active().start_container(
+                container, nested=config.backend_smolvm_nested(cfg)
+            )
             if result.returncode != 0:
                 raise click.ClickException(
                     f"Failed to start container {container}."
