@@ -35,12 +35,15 @@ from cauldron import flexbuild
 # and ro/ trees here; exports are symlinked from the two-root layout into
 # it, so native and fuse entries coexist without shadowing each other.
 FUSE_MNT = "/run/cauldron-flex"
+FUSE_DEVICE = "/dev/fuse"
 # Podman binds the container-side host flex directory here; the injected
 # client binary lives in its bin/ subdirectory.
 AGENT_BIND = "/run/cauldron"
 CLIENT_PATH = f"{AGENT_BIND}/bin/9pfuse"
 # smolvm receives the agent socket as a virtiofs unix socket at this path.
 GUEST_SOCKET_SMOLVM = "/run/cauldron-agent.sock"
+# smolvm hot-shares the injected client directory at this guest path.
+FLEXBIN_GUEST = "/opt/cauldron-flex"
 
 
 def _flex_backend():
@@ -156,6 +159,23 @@ def ensure_layout(container):
     client_dir(container).chmod(0o755)
 
 
+def prime_socket(container):
+    """Bind a placeholder socket so creation-time wiring sees a socket path.
+
+    smolvm's ``--mount-socket`` needs the host path to be a socket when the
+    machine is created; the agent unlinks and rebinds it on start (rotation
+    is invisible per S4).
+    """
+    ensure_layout(container)
+    sock = agent_socket(container)
+    if sock.exists():
+        sock.unlink()
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(sock))
+    listener.close()
+    os.chmod(sock, 0o777)
+
+
 def _inject_client(container, client_binary):
     """Copy the built client into the per-target shared directory."""
     target = client_dir(container) / "9pfuse"
@@ -209,6 +229,15 @@ def start_agent(container, agent_binary):
     )
     pidfile.write_text(str(proc.pid))
     os.chmod(d, 0o700)
+    for _ in range(40):  # up to ~2s for the socket to appear
+        if agent_alive(container) or proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    if not agent_alive(container):
+        raise RuntimeError(
+            f"flex agent failed to start on {sock} "
+            f"(path too long for AF_UNIX? see {audit_log(container)})"
+        )
     return proc
 
 
@@ -232,7 +261,3 @@ def stop_agent(container):
     if sock.exists():
         sock.unlink(missing_ok=True)
 
-
-def guest_socket(rt, container):
-    """Return the guest-side path of the agent socket for this backend."""
-    return GUEST_SOCKET_SMOLVM

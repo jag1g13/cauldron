@@ -85,7 +85,57 @@ def check():
             click.echo("unavailable")
             click.echo(f"warning: {exc}")
 
+    _check_fuse_prerequisites(cfg, rt)
+
     click.echo("All checks passed.")
+
+
+def _fuse_in_use(cfg, container):
+    """True when the project uses (or defaults to) the fuse transport."""
+    if container is None:
+        return False
+    if config.flex_transport(cfg) == "fuse" and config.flex_mounts(cfg):
+        return True
+    try:
+        return any(e.get("via") == "fuse" for e in flexmounts.load_manifest(container))
+    except ValueError:
+        return False
+
+
+def _check_fuse_prerequisites(cfg, rt):
+    """Verify host and target prerequisites for the fuse transport.
+
+    Only runs when the project actually uses (or defaults to) fuse mounts.
+    """
+    try:
+        container = project.container_name()
+    except Exception:
+        return
+    if not _fuse_in_use(cfg, container):
+        return
+
+    click.echo("Checking flex agent binaries (Go toolchain)... ", nl=False)
+    try:
+        flexbuild.ensure_binaries()
+        click.echo("ok")
+    except flexbuild.FlexBuildError as exc:
+        click.echo("failed")
+        raise click.ClickException(str(exc)) from exc
+
+    if rt.container_running(container):
+        click.echo("Checking target fuse prerequisites... ", nl=False)
+        if (
+            rt.exec_check(container, ["test", "-e", "/dev/fuse"])
+            and rt.exec_check(container, ["sh", "-c", "command -v fusermount3"])
+        ):
+            click.echo("ok")
+        else:
+            click.echo("failed")
+            raise click.ClickException(
+                "the fuse transport needs /dev/fuse and fusermount3 in the "
+                "target image (the FUSE client itself is injected by "
+                "Cauldron); add them to the image and rebuild"
+            )
 
 
 @cli.command()
@@ -529,6 +579,22 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
         root_mounts = getattr(flex_rt, "flex_root_mounts", None)
         if root_mounts is not None:
             mounts = root_mounts(container) + mounts
+        # Fuse transport prerequisites (FEAT04 part 2): creation-time wiring
+        # is unconditional whenever flex mounts are enabled, so switching
+        # a mount to --via fuse never requires recreating the target.
+        fuse_mounts_fn = getattr(flex_rt, "flex_fuse_mounts", None)
+        if fuse_mounts_fn is not None:
+            mounts = fuse_mounts_fn(container) + mounts
+        fuse_devices_fn = getattr(flex_rt, "flex_fuse_devices", None)
+        if fuse_devices_fn is not None:
+            devices = list(config.container_devices(cfg)) + fuse_devices_fn()
+        else:
+            devices = config.container_devices(cfg)
+        fuse_caps_fn = getattr(flex_rt, "flex_fuse_capabilities", None)
+        cap_add = fuse_caps_fn() if fuse_caps_fn is not None else None
+    else:
+        devices = config.container_devices(cfg)
+        cap_add = None
     # The env is always the requested project's own config. When nested, its
     # host-resource values (e.g. $SSH_AUTH_SOCK) already resolve to the real
     # host paths inherited from the parent, and the target image's defaults
@@ -545,7 +611,8 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
         mounts=mounts,
         ports=config.container_ports(cfg),
         known_hosts=config.container_known_hosts(cfg),
-        devices=config.container_devices(cfg),
+        devices=devices,
+        cap_add=cap_add,
         podman_socket=socket_path,
         podman_client=client_path,
         entrypoint=has_entrypoint,

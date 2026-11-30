@@ -284,6 +284,7 @@ def run_container(
     entrypoint=False,
     nested=False,
     network=None,
+    cap_add=None,
 ):
     """Create and start a detached container with the standard mounts.
 
@@ -366,6 +367,9 @@ def run_container(
 
     for device in devices or []:
         args.extend(["--device", device])
+
+    for cap in cap_add or []:
+        args.extend(["--cap-add", cap])
 
     for entry in known_hosts or []:
         args.extend(["--add-host", entry])
@@ -823,6 +827,108 @@ def flex_mount_cleanup(container, entries):
         destination = _flex_destination(container, entry["name"], entry["read_only"])
         if destination.exists() and os.path.ismount(destination):
             _run_host(flex_umount_argv(destination))
+
+
+# --------------------------------------------------------------------------
+# Fuse transport (FEAT04 part 2): guest-side hooks called by cauldron.flexfuse
+# --------------------------------------------------------------------------
+
+
+def flex_fuse_mounts(container):
+    """Creation-time mounts for the fuse transport.
+
+    The whole host flex directory is bound (not the socket file), so agent
+    socket rotation stays visible to the container (S4); it carries the
+    agent socket directory and the injected client binary.
+    """
+    flexmounts.ensure_layout(container)
+    from cauldron import flexfuse
+
+    flexfuse.ensure_layout(container)
+    return [
+        {
+            "source": str(flexmounts.flex_root(container)),
+            "target": flexfuse.AGENT_BIND,
+            "options": "rw",
+        }
+    ]
+
+
+def flex_fuse_devices():
+    """/dev/fuse for in-container FUSE mounts (S5)."""
+    from cauldron import flexfuse
+
+    return [flexfuse.FUSE_DEVICE]
+
+
+def flex_fuse_capabilities():
+    """CAP_SYS_ADMIN so the root in-guest client can mount directly (S5)."""
+    return ["sys_admin"]
+
+
+def _fuse_guest_socket():
+    from cauldron import flexfuse
+
+    return f"{flexfuse.AGENT_BIND}/agent/agent.sock"
+
+
+def _fuse_mounted(container):
+    from cauldron import flexfuse
+
+    return (
+        exec_capture(
+            container,
+            ["grep", "-q", f"{flexfuse.FUSE_MNT} ", "/proc/mounts"],
+            user="0",
+        )
+        is not None
+    )
+
+
+def _fuse_start_client(container):
+    from cauldron import flexfuse
+
+    script = (
+        f"mkdir -p {flexfuse.FUSE_MNT} && "
+        f"setsid {flexfuse.CLIENT_PATH} -server unix://{_fuse_guest_socket()} "
+        f"-mount {flexfuse.FUSE_MNT} -log /tmp/cauldron-9pfuse.log "
+        f">/tmp/cauldron-9pfuse.out 2>&1 < /dev/null &"
+    )
+    if exec_capture(container, ["sh", "-c", script], user="0") is None:
+        raise RuntimeError(
+            f"Failed to start the flex FUSE client in {container}; check "
+            "/tmp/cauldron-9pfuse.out inside the container"
+        )
+
+
+def _fuse_symlink(container, entry, add):
+    from cauldron import flexfuse
+
+    mode = "ro" if entry["read_only"] else "rw"
+    link = flexmounts.root_dir(container, entry["read_only"]) / entry["name"]
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    if add:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(f"{flexfuse.FUSE_MNT}/{mode}/{entry['name']}")
+
+
+def flex_fuse_entry_added(container, entry):
+    """Create the export's symlink (visible through the host-dir bind) and
+    start the in-container FUSE mount if it is not up."""
+    _fuse_symlink(container, entry, add=True)
+    if not _fuse_mounted(container):
+        _fuse_start_client(container)
+
+
+def flex_fuse_entry_removed(container, entry):
+    """Drop the export's symlink."""
+    _fuse_symlink(container, entry, add=False)
+
+
+def flex_fuse_mount_active(container, entry):
+    """The single FUSE mount carries every fuse export."""
+    return _fuse_mounted(container)
 
 
 # --------------------------------------------------------------------------

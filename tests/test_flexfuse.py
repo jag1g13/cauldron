@@ -110,15 +110,20 @@ def test_agent_alive_true_with_listening_socket(flex_home):
 
 def test_mount_add_starts_agent_and_links(flex_home, fake_backend, built, monkeypatch):
     calls = []
+    state = {"alive": False}
 
     class FakePopen:
         pid = 4242
 
         def __init__(self, cmd, **kwargs):
             calls.append(cmd)
+            state["alive"] = True  # the fake agent binds its socket
+
+        def poll(self):
+            return None
 
     monkeypatch.setattr(flexfuse.subprocess, "Popen", FakePopen)
-    # Pretend the socket is up so the second ensure sees a live agent.
+    monkeypatch.setattr(flexfuse, "agent_alive", lambda c: state["alive"])
     flexfuse.ensure_layout("c1")
 
     outcome = flexfuse.mount_add("c1", _entry(), "/home/cauldron/mounts/rw/data")
@@ -156,7 +161,11 @@ def test_reapply_establishes_mount_and_links(flex_home, fake_backend, built, mon
         def __init__(self, cmd, **kwargs):
             pass
 
+        def poll(self):
+            return None
+
     monkeypatch.setattr(flexfuse.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(flexfuse, "agent_alive", lambda c: True)
     seen = []
     flexfuse.reapply("c1", [_entry("a"), _entry("b", read_only=True)], warn=seen.append)
     assert seen == []
