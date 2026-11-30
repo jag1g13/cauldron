@@ -21,6 +21,12 @@ in `docs/spec/features/FEAT04-tasks.md`. No code in `src/` is changed here.
   container PASSes with `--device /dev/fuse --cap-add sys_admin` plus
   `fusermount3` + client in the image (any piece missing = fail); SELinux
   sub-item deferred (no SELinux kernel here).
+- `RESULTS-fuse-transport.md` — S6: end-to-end PASS on smolvm and rootless
+  podman: live add/remove without remount, rw round-trips, ro enforced
+  (EROFS server-side), containment via `openat2(RESOLVE_BENEATH)` (no
+  escape; secret never leaks), audit log, ~94 MB/s vs 342 MB/s native
+  virtiofs. Prototypes in `agent-src/` (`flexagent.go`, `agenttest.go`;
+  build like the README's S3 recipe with `go build`).
 
 ## Reproducing S3
 

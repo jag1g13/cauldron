@@ -268,7 +268,10 @@ in-process mocking, skips when facilities are absent):
 
 ## Part 2 (deferred): FUSE-over-socket transport
 
-Not scheduled until (a) a backend needs it and (b) spikes S3–S6 pass. The
+Not scheduled until (a) a backend needs it and (b) spikes S3–S6 pass —
+**(b) satisfied 2026-11-30**: S3–S6 are complete
+(`spike/flex-fuse/`, prototypes in `spike/flex-fuse/agent-src/`; only the
+S5 SELinux sub-item deferred to a Fedora/RHEL host). The
 agent described here is also the audit/access-control point of the feature;
 native transports do not benefit from it (see [Security](#security)).
 

@@ -89,7 +89,9 @@ native hot-mount needs it and its spikes pass.
 ## Part 2 — FUSE-over-socket transport (DEFERRED)
 
 Gate: a backend with no native hot-mount needs it, and S3–S6 pass. Do not
-start implementation tasks before the gates.
+start implementation tasks before the gates. **Spike gate cleared 2026-11-30**
+(S3–S6 done; S5's SELinux sub-item deferred to a Fedora/RHEL host). The
+implementation trigger — a backend needing it — still stands.
 
 ### Spikes
 
@@ -129,15 +131,17 @@ start implementation tasks before the gates.
     control-channel mount only). — blocked: no SELinux kernel in this
     environment; needs a Fedora/RHEL host (same bucket as S2).
   Deliverable: `RESULTS-podman-fuse.md`.
-- [ ] **S6 — end-to-end proof** (`spike/flex-fuse/`): on a real smolvm machine
-  and a real rootless container:
-  - [ ] live add/remove: entries appear/disappear in the guest without
+- [x] **S6 — end-to-end proof** (`spike/flex-fuse/`) — all items pass on a
+  real smolvm machine and a real rootless container; see
+  `RESULTS-fuse-transport.md` and the prototypes in `agent-src/`
+  (flexagent + agenttest, p9 v0.3.0).
+  - [x] live add/remove: entries appear/disappear in the guest without
     remount;
-  - [ ] rw round-trips reach the host; ro is enforced for read-only exports;
-  - [ ] export-root containment: non-exported host paths unreachable (walk
+  - [x] rw round-trips reach the host; ro is enforced for read-only exports;
+  - [x] export-root containment: non-exported host paths unreachable (walk
     escapes rejected); duplicate-name and mode-root rules preserved;
-  - [ ] audit log records access; log location + privacy note documented;
-  - [ ] indicative performance versus the native paths (file traversal and
+  - [x] audit log records access; log location + privacy note documented;
+  - [x] indicative performance versus the native paths (file traversal and
     bulk copy), to confirm adequacy for the flex use case.
   Deliverable: `RESULTS-fuse-transport.md`.
 
