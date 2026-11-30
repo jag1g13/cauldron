@@ -399,6 +399,17 @@ def applied_hash(spec):
     return marker.read_text().strip() if marker.is_file() else None
 
 
+def applied_target_hash(spec):
+    """Return the hash the target container was created under, or None."""
+    marker = spec["state_dir"] / "target.hash"
+    return marker.read_text().strip() if marker.is_file() else None
+
+
+def record_target_hash(spec):
+    """Record the hash a target container was created under."""
+    (spec["state_dir"] / "target.hash").write_text(spec["hash"] + "\n")
+
+
 def reconcile(project_dir, policy, backend_type, warn=None):
     """Render and deploy the gateway config; return the spec.
 
@@ -495,14 +506,32 @@ def stop_gateway(spec):
         podman.stop_container(spec["container"])
 
 
+def _remove_gateway(container, network, logs_dir=None):
+    """Remove a gateway container and network; optionally its logs."""
+    if podman.container_exists(container):
+        podman.remove_container(container, force=True)
+    if podman.network_exists(network):
+        podman.network_remove(network)
+    if logs_dir:
+        shutil.rmtree(logs_dir, ignore_errors=True)
+
+
 def remove_gateway(spec, purge_logs=False):
     """Remove the gateway container and network; keep logs unless asked."""
-    if podman.container_exists(spec["container"]):
-        podman.remove_container(spec["container"], force=True)
-    if podman.network_exists(spec["network"]):
-        podman.network_remove(spec["network"])
-    if purge_logs:
-        shutil.rmtree(spec["state_dir"] / "logs", ignore_errors=True)
+    logs = spec["state_dir"] / "logs" if purge_logs else None
+    _remove_gateway(spec["container"], spec["network"], logs)
+
+
+def teardown(project_dir, purge_logs=False):
+    """Remove a project's gateway container and network without a policy.
+
+    Used by ``cauldron rm`` so cleanup also runs after the ``[network]``
+    table was removed from the config.
+    """
+    key = project_key(project_dir)
+    container, network = gateway_names(key)
+    logs = project_state_dir(project_dir, key) / "logs" if purge_logs else None
+    _remove_gateway(container, network, logs)
 
 
 def probe_raw_egress(spec):
@@ -552,8 +581,8 @@ def target_settings(spec, backend_type):
             settings["networks"] = [spec["network"]]
         else:
             settings["networks"] = [podman.DEFAULT_NETWORK, spec["network"]]
-        settings["dns"] = [spec["subnet"]["container_ip"]]
         if policy["inject_env"]:
+            settings["dns"] = [spec["subnet"]["container_ip"]]
             gateway = f"http://{spec['subnet']['container_ip']}:{PROXY_PORT}"
             settings["env"].update(_proxy_env(gateway))
             settings["env"].update(_ca_env())

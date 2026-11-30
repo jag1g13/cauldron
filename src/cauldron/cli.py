@@ -4,7 +4,22 @@ import sys
 
 import click
 
-from cauldron import backend, config, devcontainers, podman_remote, project, ssh, vscode
+from cauldron import (
+    backend,
+    config,
+    devcontainers,
+    egress,
+    podman,
+    podman_remote,
+    project,
+    ssh,
+    vscode,
+)
+
+
+def _egress_warn(message):
+    """Surface an egress warning on the terminal without failing."""
+    click.echo(f"warning: {message}")
 
 
 def _read_data_file(name):
@@ -75,7 +90,65 @@ def check():
             click.echo("unavailable")
             click.echo(f"warning: {exc}")
 
+    _report_egress_capabilities(cfg, backend_name)
+
     click.echo("All checks passed.")
+
+
+def _report_egress_capabilities(cfg, backend_name):
+    """Report the egress transport availability when a policy is active."""
+    policy = config.network_policy(cfg)
+    if not policy:
+        return
+
+    click.echo(f"Checking egress ({policy['mode']} mode)... ", nl=False)
+    if policy["mode"] == "steer":
+        click.echo("steer is best-effort, not a security boundary")
+        return
+
+    if backend_name == "smolvm":
+        click.echo("enforced")
+        click.echo(
+            "  smolvm enforce uses the native hostname allowlist; readonly "
+            "domains degrade to open (no interception)"
+        )
+        return
+
+    fatal, warns = egress.contradictory_options(
+        policy,
+        config.container_network(cfg),
+        config.container_podman_socket(cfg),
+        backend_name,
+    )
+    for message in warns:
+        _egress_warn(message)
+    if fatal:
+        click.echo("unavailable")
+        click.echo(f"  {fatal}")
+        return
+
+    # Podman enforce depends on the runtime's internal-network isolation,
+    # which a nested runtime interception can defeat; report the probe result.
+    try:
+        spec = egress.reconcile(
+            project.project_dir(), policy, backend_name, warn=_egress_warn
+        )
+    except (RuntimeError, FileNotFoundError) as exc:
+        click.echo("unavailable")
+        click.echo(f"  gateway reconcile failed: {exc}")
+        return
+    if not podman.network_exists(spec["network"]):
+        click.echo("ready")
+        click.echo("  private network not created yet (cauldron up creates it)")
+        return
+    if egress.probe_raw_egress(spec):
+        click.echo("unavailable")
+        click.echo(
+            "  raw-IP egress leaks from internal networks on this host "
+            '(nested runtime); use mode = "steer"'
+        )
+    else:
+        click.echo("enforced")
 
 
 @cli.command()
@@ -286,6 +359,51 @@ def _recover_template_base(result, base_image, project_dir):
     return None
 
 
+def _prepare_egress(cfg, project_dir, policy):
+    """Refuse contradictions, reconcile and start the gateway.
+
+    Returns the ``(spec, settings)`` pair the target container needs. Any
+    failure (contradictory options, a leaking enforce probe, image build,
+    gateway start) aborts before the target is created, per the spec's
+    "never start a target whose gateway is not running" rule.
+    """
+    backend_type = config.backend_type(cfg)
+    fatal, warns = egress.contradictory_options(
+        policy,
+        config.container_network(cfg),
+        config.container_podman_socket(cfg),
+        backend_type,
+    )
+    if fatal:
+        raise click.ClickException(
+            f'{fatal}. Use mode = "steer", or remove the conflicting option.'
+        )
+    for message in warns:
+        _egress_warn(message)
+    if podman_remote.running_in_remote():
+        _egress_warn(
+            "egress control is designed for projects run directly on the "
+            "host; inside a nested cauldron the gateway settings may not "
+            "resolve"
+        )
+
+    spec = egress.reconcile(project_dir, policy, backend_type, warn=_egress_warn)
+    egress.ensure_network(spec)
+    if policy["mode"] == "enforce" and backend_type == "podman":
+        if egress.probe_raw_egress(spec):
+            raise click.ClickException(
+                "Enforcement probe failed: a container attached only to the "
+                "private egress network still reached the internet by raw IP "
+                "(a nested runtime interception is completing the "
+                'connections). mode = "enforce" cannot hold on this host; '
+                'use mode = "steer".'
+            )
+    if spec["changed"] or not podman.container_running(spec["container"]):
+        click.echo(f"Starting egress gateway {spec['container']}...")
+        egress.start_gateway(spec)
+    return spec, egress.target_settings(spec, backend_type)
+
+
 def _start_project_container(container, build=False, no_build=False, restart=False):
     """Ensure the project's container exists and is running.
 
@@ -312,6 +430,22 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
     podman_socket = config.container_podman_socket(cfg)
     build_network = config.container_build_network(cfg)
     has_entrypoint = "entrypoint" in scripts
+
+    policy = config.network_policy(cfg)
+    egress_spec = None
+    egress_settings = None
+    if policy:
+        egress_spec, egress_settings = _prepare_egress(cfg, project_dir, policy)
+        if (
+            backend.active().container_exists(container)
+            and (applied := egress.applied_target_hash(egress_spec)) is not None
+            and applied != egress_spec["hash"]
+        ):
+            _egress_warn(
+                "egress policy changed since this container was created; it "
+                "still carries the old injected settings — recreate it with "
+                "`cauldron up --build`"
+            )
 
     if backend.active().container_exists(container):
         if restart:
@@ -466,6 +600,18 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
     # host paths inherited from the parent, and the target image's defaults
     # (PATH, etc.) are left intact rather than being replaced by the parent's.
     env = config.container_env(cfg)
+    run_kwargs = {}
+    if egress_settings:
+        env = egress.merge_injected_env(env, egress_settings["env"], warn=_egress_warn)
+        mounts = mounts + egress_settings["mounts"]
+        if egress_settings.get("networks"):
+            run_kwargs["networks"] = egress_settings["networks"]
+        if egress_settings.get("dns"):
+            run_kwargs["dns"] = egress_settings["dns"]
+        if egress_settings.get("net_backend"):
+            run_kwargs["net_backend"] = egress_settings["net_backend"]
+        if egress_settings.get("allow_hosts"):
+            run_kwargs["allow_hosts"] = egress_settings["allow_hosts"]
     result = backend.active().run_container(
         name=container,
         image=image,
@@ -483,6 +629,7 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
         entrypoint=has_entrypoint,
         nested=config.backend_smolvm_nested(cfg),
         network=config.container_network(cfg),
+        **run_kwargs,
     )
     if result.returncode != 0:
         raise click.ClickException(
@@ -491,6 +638,9 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
 
     if not backend.active().container_running(container):
         raise click.ClickException(f"Container {container} did not start.")
+
+    if egress_spec:
+        egress.record_target_hash(egress_spec)
 
     _ensure_runtime_dir(container, uid, gid)
     if not _run_lifecycle_hook(container, "post_start", scripts):
@@ -536,6 +686,17 @@ def stop(name):
     if not backend.active().stop_container(container):
         raise click.ClickException(f"Failed to stop container {container}.")
 
+    # In steer mode the gateway stops with the target; in enforce mode it
+    # stays up (and keeps the private network owned) until `cauldron rm`.
+    project_dir = project.project_dir()
+    cfg = config.load_config(project_dir)
+    policy = config.network_policy(cfg)
+    if policy and policy["mode"] == "steer":
+        spec = egress.render_state(
+            project_dir, policy, config.backend_type(cfg), warn=_egress_warn
+        )
+        egress.stop_gateway(spec)
+
     click.echo(f"Container {container} stopped.")
 
 
@@ -544,7 +705,12 @@ def stop(name):
 @click.option(
     "--force", is_flag=True, help="Stop a running container before removing it."
 )
-def rm(name, force):
+@click.option(
+    "--purge-logs",
+    is_flag=True,
+    help="Also delete the egress gateway access logs for this project.",
+)
+def rm(name, force, purge_logs):
     """Remove the project's container."""
     container = project.container_name(override=name)
 
@@ -561,6 +727,11 @@ def rm(name, force):
     if not backend.active().remove_container(container, force=force):
         raise click.ClickException(f"Failed to remove container {container}.")
 
+    project_dir = project.project_dir()
+    if egress.project_state_dir(project_dir).is_dir():
+        egress.teardown(project_dir, purge_logs=purge_logs)
+        click.echo("Egress gateway and private network removed.")
+
     click.echo(f"Container {container} removed.")
 
 
@@ -572,28 +743,41 @@ def ps(all_containers):
     """List Cauldron-managed containers."""
     containers = backend.active().list_containers(all_containers=all_containers)
 
-    if not containers:
+    # Egress gateways are infrastructure, not projects: they are counted in
+    # the footer rather than listed as rows.
+    gateways = [
+        c for c in containers if c["name"].startswith(f"{egress.GATEWAY_PREFIX}-")
+    ]
+    containers = [c for c in containers if c not in gateways]
+
+    if containers:
+        name_width = max(len(c["name"]) for c in containers)
+        image_width = max(len(c["image"]) for c in containers)
+        status_width = max(len(c["status"]) for c in containers)
+        ports = [", ".join(c["ports"]) or "-" for c in containers]
+        ports_width = max(len(p) for p in ports)
+
+        header = (
+            f"{'NAME':<{name_width}}  {'IMAGE':<{image_width}}  "
+            f"{'STATUS':<{status_width}}  {'PORTS':<{ports_width}}  PROJECT"
+        )
+        click.echo(header)
+        for c, ports_str in zip(containers, ports):
+            click.echo(
+                f"{c['name']:<{name_width}}  "
+                f"{c['image']:<{image_width}}  "
+                f"{c['status']:<{status_width}}  "
+                f"{ports_str:<{ports_width}}  "
+                f"{c['project_dir']}"
+            )
+    elif not gateways:
         click.echo("No Cauldron containers.")
         return
 
-    name_width = max(len(c["name"]) for c in containers)
-    image_width = max(len(c["image"]) for c in containers)
-    status_width = max(len(c["status"]) for c in containers)
-    ports = [", ".join(c["ports"]) or "-" for c in containers]
-    ports_width = max(len(p) for p in ports)
-
-    header = (
-        f"{'NAME':<{name_width}}  {'IMAGE':<{image_width}}  "
-        f"{'STATUS':<{status_width}}  {'PORTS':<{ports_width}}  PROJECT"
-    )
-    click.echo(header)
-    for c, ports_str in zip(containers, ports):
+    if gateways:
         click.echo(
-            f"{c['name']:<{name_width}}  "
-            f"{c['image']:<{image_width}}  "
-            f"{c['status']:<{status_width}}  "
-            f"{ports_str:<{ports_width}}  "
-            f"{c['project_dir']}"
+            f"{len(gateways)} egress gateway(s): "
+            + ", ".join(sorted(g["name"] for g in gateways))
         )
 
 
@@ -657,3 +841,113 @@ def code(name):
     click.echo(f"Opening {project_dir} in VSCode...")
     exit_code = vscode.open_in_code(container, project_dir)
     raise SystemExit(exit_code)
+
+
+@cli.group("egress")
+def egress_group():
+    """Inspect and manage egress control for this project."""
+
+
+@egress_group.command()
+def status():
+    """Show the effective egress policy and gateway state."""
+    project_dir = project.project_dir()
+    cfg = config.load_config(project_dir)
+    policy = config.network_policy(cfg)
+    if not policy:
+        raise click.ClickException("No [network] egress policy is configured.")
+    backend_type = config.backend_type(cfg)
+    state = egress.gateway_status(project_dir, policy, backend_type, warn=_egress_warn)
+    click.echo(f"Project: {project_dir}")
+    click.echo(f"Backend: {state['backend']}  Mode: {state['mode']}")
+    if state["mode"] == "steer":
+        click.echo("  steer is best-effort: it is not a security boundary")
+    else:
+        transport = (
+            "Podman internal network"
+            if state["backend"] == "podman"
+            else "smolvm native hostname allowlist"
+        )
+        click.echo(f"  enforce via the {transport}")
+    click.echo(
+        f"Gateway: {state['container']} "
+        f"({'running' if state['gateway_running'] else 'stopped'}, "
+        f"image {'built' if state['image_exists'] else 'not built'})"
+    )
+    click.echo(
+        f"Network: {state['network']} "
+        f"({'exists' if state['network_exists'] else 'absent'})"
+    )
+    click.echo(
+        f"Rules: {state['allowed_open']} open, "
+        f"{state['allowed_readonly']} readonly; interception "
+        f"{'on' if state['interception'] else 'off'}"
+    )
+    if state["readonly_requested"] and not state["interception"]:
+        click.echo(
+            "warning: readonly domains are degraded to open on this backend/mode"
+        )
+    if state["proxy_address"]:
+        click.echo(f"Proxy: {state['proxy_address']}")
+    else:
+        click.echo("Proxy: not injected (backend enforces natively)")
+    click.echo(
+        "DNS: "
+        + ("pointed at the gateway" if state["dns_injected"] else "not injected")
+    )
+    click.echo(f"State: {state['state_dir']}")
+    if state["stale_policy"]:
+        click.echo(
+            "warning: the policy changed since the gateway started; run "
+            "'cauldron egress reload'"
+        )
+
+
+@egress_group.command()
+@click.option(
+    "--lines",
+    "-n",
+    default=50,
+    show_default=True,
+    help="Number of trailing log lines to print.",
+)
+def logs(lines):
+    """Print the gateway's access log."""
+    path = egress.logs_path(project.project_dir())
+    if not path.is_file():
+        raise click.ClickException(f"No gateway access log at {path}.")
+    for line in path.read_text().splitlines()[-lines:]:
+        click.echo(line)
+
+
+@egress_group.command()
+def reload():
+    """Re-render the gateway config and restart it if it changed."""
+    project_dir = project.project_dir()
+    cfg = config.load_config(project_dir)
+    policy = config.network_policy(cfg)
+    if not policy:
+        raise click.ClickException("No [network] egress policy is configured.")
+    spec = egress.reconcile(
+        project_dir, policy, config.backend_type(cfg), warn=_egress_warn
+    )
+    if spec["changed"] or not podman.container_running(spec["container"]):
+        egress.ensure_network(spec)
+        egress.start_gateway(spec)
+        click.echo(f"Egress gateway {spec['container']} restarted.")
+    else:
+        click.echo("Egress gateway config unchanged.")
+
+
+@egress_group.command("rotate-ca")
+def rotate_ca():
+    """Regenerate the host-wide egress CA (rare; invalidates baked trust)."""
+    if not click.confirm(
+        "Regenerate the host-wide egress CA? Certificates baked into project "
+        "images become invalid; every project needs a fresh "
+        "'cauldron up --build' and its gateway an 'cauldron egress reload'.",
+        default=False,
+    ):
+        raise SystemExit("Aborted.")
+    egress.rotate_ca()
+    click.echo(f"CA regenerated at {egress.ca_crt_path()}.")

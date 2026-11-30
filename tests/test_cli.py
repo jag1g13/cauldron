@@ -1429,3 +1429,411 @@ def test_init_keeps_existing_files():
             == '[env]\nFOO = "bar"\n'
         )
         assert pathlib.Path(".cauldron/post_build.sh").read_text() == "custom\n"
+
+
+def _egress_toml(mode="steer", container_extra=""):
+    return f'[network]\nmode = "{mode}"\nallowed = ["example.com"]\n' + container_extra
+
+
+def _write_egress_project(tmp_path, toml=None):
+    cauldron_dir = tmp_path / ".cauldron"
+    cauldron_dir.mkdir()
+    (cauldron_dir / "cauldron.toml").write_text(
+        toml if toml is not None else _egress_toml()
+    )
+
+
+def _egress_spec(tmp_path):
+    return {
+        "key": "abc123abc123",
+        "container": "cauldron-egress-abc123abc123",
+        "network": "cauldron-egress-abc123abc123-net",
+        "subnet": {
+            "subnet": "10.89.9.0/24",
+            "gateway_ip": "10.89.9.1",
+            "container_ip": "10.89.9.2",
+            "ip_range": "10.89.9.32-10.89.9.63",
+        },
+        "state_dir": tmp_path / "egress-state" / "proj",
+        "image": "cauldron-egress:abc",
+        "policy": {
+            "mode": "steer",
+            "dns": [],
+            "inject_env": True,
+            "allowed": {"example.com": "open"},
+        },
+        "interception": False,
+        "dns": ["9.9.9.9"],
+        "published_port": None,
+        "squid_conf": "",
+        "dnsmasq_conf": "",
+        "hash": "hash-current",
+        "backend_type": "podman",
+        "changed": False,
+    }
+
+
+def _egress_settings():
+    return {
+        "networks": ["podman", "cauldron-egress-abc123abc123-net"],
+        "dns": ["10.89.9.2"],
+        "net_backend": None,
+        "allow_hosts": [],
+        "env": {"http_proxy": "http://10.89.9.2:3128"},
+        "mounts": [
+            {"source": "/trust", "target": "/etc/cauldron-egress", "options": "ro"}
+        ],
+    }
+
+
+def _invoke_up_with_egress(tmp_path, extra_patches=(), run_container=None):
+    """Run `cauldron up` with egress internals patched; capture run kwargs."""
+    captured = {}
+    if run_container is None:
+
+        def run_container(**kwargs):
+            captured.update(kwargs)
+            return _ok()
+
+    with ExitStack() as stack:
+        for p in (
+            patch("cauldron.podman.container_exists", return_value=False),
+            patch("cauldron.podman.image_exists", return_value=True),
+            patch("cauldron.podman.container_running", return_value=True),
+            patch("cauldron.podman.run_container", side_effect=run_container),
+            patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path),
+            patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"),
+            patch("cauldron.ssh.ensure_remote_ssh"),
+        ):
+            stack.enter_context(p)
+        for p in extra_patches:
+            stack.enter_context(p)
+        runner = CliRunner()
+        result = runner.invoke(cli, ["up"])
+    return result, captured
+
+
+def test_up_injects_egress_settings(tmp_path):
+    _write_egress_project(tmp_path)
+    spec = _egress_spec(tmp_path)
+    recorded = []
+    started = []
+    with ExitStack() as extra:
+        patches = [
+            patch("cauldron.egress.reconcile", return_value=spec),
+            patch("cauldron.egress.ensure_network"),
+            patch("cauldron.egress.target_settings", return_value=_egress_settings()),
+            patch("cauldron.egress.applied_target_hash", return_value=None),
+            patch(
+                "cauldron.egress.record_target_hash",
+                side_effect=lambda s: recorded.append(s["hash"]),
+            ),
+            patch(
+                "cauldron.egress.start_gateway", side_effect=lambda s: started.append(s)
+            ),
+        ]
+        for p in patches:
+            extra.enter_context(p)
+        with extra:
+            result, captured = _invoke_up_with_egress(tmp_path)
+    assert result.exit_code == 0, result.output
+    assert captured["networks"] == ["podman", "cauldron-egress-abc123abc123-net"]
+    assert captured["dns"] == ["10.89.9.2"]
+    assert captured["env"]["http_proxy"] == "http://10.89.9.2:3128"
+    assert {"source": "/trust", "target": "/etc/cauldron-egress", "options": "ro"} in (
+        captured["mounts"]
+    )
+    # Gateway already running and config unchanged: no restart.
+    assert started == []
+    assert recorded == ["hash-current"]
+
+
+def test_up_enforce_refuses_podman_socket(tmp_path):
+    _write_egress_project(
+        tmp_path,
+        _egress_toml("enforce", "[container]\npodman_socket = true\n"),
+    )
+    result, _ = _invoke_up_with_egress(tmp_path)
+    assert result.exit_code != 0
+    assert "podman_socket" in result.output
+    assert "steer" in result.output
+
+
+def test_up_enforce_refuses_host_network(tmp_path):
+    _write_egress_project(
+        tmp_path,
+        _egress_toml("enforce", '[container]\nnetwork = "host"\n'),
+    )
+    result, _ = _invoke_up_with_egress(tmp_path)
+    assert result.exit_code != 0
+    assert "host" in result.output
+
+
+def test_up_enforce_refuses_leaky_probe(tmp_path):
+    _write_egress_project(tmp_path, _egress_toml("enforce"))
+    spec = _egress_spec(tmp_path)
+    spec["policy"] = {**spec["policy"], "mode": "enforce"}
+    with ExitStack() as extra:
+        for p in (
+            patch("cauldron.egress.reconcile", return_value=spec),
+            patch("cauldron.egress.ensure_network"),
+            patch("cauldron.egress.probe_raw_egress", return_value=True),
+        ):
+            extra.enter_context(p)
+        with extra:
+            result, captured = _invoke_up_with_egress(tmp_path)
+    assert result.exit_code != 0
+    assert 'use mode = "steer"' in result.output
+    assert captured == {}
+
+
+def test_up_warns_about_stale_target_settings(tmp_path):
+    _write_egress_project(tmp_path)
+    spec = _egress_spec(tmp_path)
+    with ExitStack() as extra:
+        for p in (
+            patch("cauldron.egress.reconcile", return_value=spec),
+            patch("cauldron.egress.ensure_network"),
+            patch("cauldron.egress.target_settings", return_value=_egress_settings()),
+            patch("cauldron.egress.applied_target_hash", return_value="hash-old"),
+            patch("cauldron.egress.record_target_hash"),
+            patch("cauldron.podman.container_exists", return_value=True),
+            patch(
+                "cauldron.podman.restart_container",
+                return_value=subprocess.CompletedProcess(args=[], returncode=0),
+            ),
+            patch("cauldron.podman.container_running", return_value=True),
+            patch("cauldron.podman.container_mounts", return_value=[]),
+            patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path),
+            patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"),
+        ):
+            extra.enter_context(p)
+        with extra:
+            result = CliRunner().invoke(cli, ["up"])
+    assert result.exit_code == 0, result.output
+    assert "old injected settings" in result.output
+    assert "cauldron up --build" in result.output
+
+
+def test_stop_stops_gateway_in_steer_mode(tmp_path):
+    _write_egress_project(tmp_path)
+    stopped = []
+    with ExitStack() as extra:
+        for p in (
+            patch("cauldron.podman.container_exists", return_value=True),
+            patch("cauldron.podman.stop_container", return_value=True),
+            patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path),
+            patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"),
+            patch("cauldron.egress.render_state", return_value=_egress_spec(tmp_path)),
+            patch(
+                "cauldron.egress.stop_gateway", side_effect=lambda s: stopped.append(s)
+            ),
+        ):
+            extra.enter_context(p)
+        with extra:
+            result = CliRunner().invoke(cli, ["stop"])
+    assert result.exit_code == 0, result.output
+    assert len(stopped) == 1
+
+
+def test_stop_leaves_enforce_gateway_up(tmp_path):
+    _write_egress_project(tmp_path, _egress_toml("enforce"))
+    with ExitStack() as extra:
+        for p in (
+            patch("cauldron.podman.container_exists", return_value=True),
+            patch("cauldron.podman.stop_container", return_value=True),
+            patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path),
+            patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"),
+        ):
+            extra.enter_context(p)
+        stop_gateway = extra.enter_context(patch("cauldron.egress.stop_gateway"))
+        with extra:
+            result = CliRunner().invoke(cli, ["stop"])
+    assert result.exit_code == 0, result.output
+    stop_gateway.assert_not_called()
+
+
+def test_rm_tears_down_egress_state(tmp_path):
+    _write_egress_project(tmp_path)
+    state = tmp_path / "egress-state" / "proj"
+    (state / "logs").mkdir(parents=True)
+    torn = []
+    with ExitStack() as extra:
+        for p in (
+            patch("cauldron.podman.container_exists", return_value=True),
+            patch("cauldron.podman.remove_container", return_value=True),
+            patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path),
+            patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"),
+            patch("cauldron.egress.project_state_dir", return_value=state),
+            patch(
+                "cauldron.egress.teardown",
+                side_effect=lambda d, purge_logs=False: torn.append(purge_logs),
+            ),
+        ):
+            extra.enter_context(p)
+        with extra:
+            result = CliRunner().invoke(cli, ["rm", "--purge-logs"])
+    assert result.exit_code == 0, result.output
+    assert torn == [True]
+
+
+def test_ps_counts_gateways_in_footer():
+    rows = [
+        {
+            "name": "cauldron-proj",
+            "image": "cauldron-proj:latest",
+            "status": "running",
+            "ports": [],
+            "project_dir": "/p",
+        },
+        {
+            "name": "cauldron-egress-abc123abc123",
+            "image": "cauldron-egress:abc",
+            "status": "running",
+            "ports": [],
+            "project_dir": "",
+        },
+    ]
+    with patch("cauldron.podman.list_containers", return_value=rows):
+        result = CliRunner().invoke(cli, ["ps"])
+    assert result.exit_code == 0, result.output
+    assert "cauldron-proj" in result.output
+    assert "cauldron-egress-abc123abc123" not in result.output.split("\n")[0]
+    assert "1 egress gateway(s): cauldron-egress-abc123abc123" in result.output
+
+
+def test_egress_status_requires_policy(tmp_path):
+    with ExitStack() as extra:
+        for p in (
+            patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path),
+            patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"),
+        ):
+            extra.enter_context(p)
+        with extra:
+            result = CliRunner().invoke(cli, ["egress", "status"])
+    assert result.exit_code != 0
+    assert "No [network]" in result.output
+
+
+def test_egress_status_prints_state(tmp_path):
+    _write_egress_project(tmp_path)
+    state = {
+        "backend": "podman",
+        "mode": "steer",
+        "container": "cauldron-egress-x",
+        "network": "cauldron-egress-x-net",
+        "gateway_running": True,
+        "network_exists": True,
+        "image": "cauldron-egress:abc",
+        "image_exists": True,
+        "allowed_open": 1,
+        "allowed_readonly": 0,
+        "readonly_requested": False,
+        "interception": False,
+        "dns_injected": True,
+        "proxy_address": "http://10.89.9.2:3128",
+        "stale_policy": False,
+        "state_dir": str(tmp_path / "state"),
+    }
+    with ExitStack() as extra:
+        for p in (
+            patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path),
+            patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"),
+            patch("cauldron.egress.gateway_status", return_value=state),
+        ):
+            extra.enter_context(p)
+        with extra:
+            result = CliRunner().invoke(cli, ["egress", "status"])
+    assert result.exit_code == 0, result.output
+    assert "steer is best-effort" in result.output
+    assert "1 open, 0 readonly" in result.output
+    assert "Proxy: http://10.89.9.2:3128" in result.output
+
+
+def test_egress_status_warns_on_readonly_degradation(tmp_path):
+    _write_egress_project(tmp_path, _egress_toml("enforce"))
+    state = {
+        "backend": "smolvm",
+        "mode": "enforce",
+        "container": "cauldron-egress-x",
+        "network": "cauldron-egress-x-net",
+        "gateway_running": False,
+        "network_exists": False,
+        "image": "cauldron-egress:abc",
+        "image_exists": True,
+        "allowed_open": 1,
+        "allowed_readonly": 0,
+        "readonly_requested": True,
+        "interception": False,
+        "dns_injected": False,
+        "proxy_address": None,
+        "stale_policy": False,
+        "state_dir": str(tmp_path / "state"),
+    }
+    with ExitStack() as extra:
+        for p in (
+            patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path),
+            patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"),
+            patch("cauldron.egress.gateway_status", return_value=state),
+        ):
+            extra.enter_context(p)
+        with extra:
+            result = CliRunner().invoke(cli, ["egress", "status"])
+    assert result.exit_code == 0, result.output
+    assert "degraded to open" in result.output
+    assert "smolvm native hostname allowlist" in result.output
+
+
+def test_egress_logs_tails(tmp_path, monkeypatch):
+    from cauldron import egress as egress_module
+
+    monkeypatch.setenv("CAULDRON_EGRESS_DIR", str(tmp_path / "egress-state"))
+    monkeypatch.chdir(tmp_path)
+    logs = (
+        tmp_path
+        / "egress-state"
+        / egress_module.project_state_dir(tmp_path).name
+        / "logs"
+    )
+    logs.mkdir(parents=True)
+    (logs / "access.log").write_text("line1\nline2\nline3\n")
+    result = CliRunner().invoke(cli, ["egress", "logs", "-n", "2"])
+    assert result.exit_code == 0, result.output
+    assert "line1" not in result.output
+    assert "line2" in result.output and "line3" in result.output
+
+
+def test_egress_reload_reports_unchanged(tmp_path):
+    _write_egress_project(tmp_path)
+    spec = _egress_spec(tmp_path)
+    with ExitStack() as extra:
+        for p in (
+            patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path),
+            patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"),
+            patch("cauldron.egress.reconcile", return_value=spec),
+            patch("cauldron.podman.container_running", return_value=True),
+        ):
+            extra.enter_context(p)
+        start_gateway = extra.enter_context(patch("cauldron.egress.start_gateway"))
+        with extra:
+            result = CliRunner().invoke(cli, ["egress", "reload"])
+    assert result.exit_code == 0, result.output
+    assert "unchanged" in result.output
+    start_gateway.assert_not_called()
+
+
+def test_check_reports_egress_mode(tmp_path):
+    _write_egress_project(tmp_path)
+    with ExitStack() as extra:
+        for p in (
+            patch("cauldron.project.pathlib.Path.cwd", return_value=tmp_path),
+            patch("cauldron.config.CONFIG_GLOBAL_PATH", tmp_path / "missing.toml"),
+            patch("cauldron.podman.version", return_value=True),
+            patch("cauldron.podman.ensure_base_image", return_value=True),
+            patch("cauldron.podman.run_test_container", return_value=True),
+        ):
+            extra.enter_context(p)
+        with extra:
+            result = CliRunner().invoke(cli, ["check"])
+    assert result.exit_code == 0, result.output
+    assert "steer is best-effort, not a security boundary" in result.output
