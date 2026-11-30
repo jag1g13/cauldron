@@ -15,6 +15,8 @@ from cauldron.project import DEFAULT_CONTAINER_PREFIX
 BASE_IMAGE = "docker.io/library/debian:trixie-slim"
 CONTAINER_HOME = "/home/cauldron"
 PROJECT_LABEL = "cauldron.project_dir"
+DEFAULT_NETWORK = "podman"
+EGRESS_PROBE_TIMEOUT = 5
 PODMAN_CLIENT_PATH = "/usr/local/bin/cauldron-podman"
 PODMAN_ALIAS_PATH = "/usr/local/bin/podman"
 
@@ -284,6 +286,8 @@ def run_container(
     entrypoint=False,
     nested=False,
     network=None,
+    networks=None,
+    dns=None,
 ):
     """Create and start a detached container with the standard mounts.
 
@@ -303,6 +307,10 @@ def run_container(
     ``network`` is an optional value for Podman's ``--network`` flag (for
     example ``host``). Note that Podman discards ``ports`` in host network
     mode, warning as it starts the container.
+    ``networks`` is a list of ``--network`` values (egress control attaches the
+    default plus the private egress network; the first is primary); it
+    replaces ``network`` when given. ``dns`` is a list of resolver addresses
+    passed as repeated ``--dns`` flags.
     ``nested`` is smolvm-specific and ignored.
 
     When ``entrypoint`` is True, the image's configured entrypoint is used and
@@ -333,8 +341,14 @@ def run_container(
 
     args.extend(["-e", f"HOME={CONTAINER_HOME}"])
 
-    if network:
+    if networks:
+        for attached in networks:
+            args.extend(["--network", attached])
+    elif network:
         args.extend(["--network", network])
+
+    for server in dns or []:
+        args.extend(["--dns", server])
 
     podman_socket_url = None
     if podman_socket and podman_client:
@@ -532,6 +546,80 @@ def remove_container(name, force=False):
         args.append("-f")
     args.append(name)
     return _run(args).returncode == 0
+
+
+def network_exists(network):
+    """Return True if the Podman network exists."""
+    return _run(["network", "exists", network]).returncode == 0
+
+
+def network_create(network, internal=False, subnet=None, gateway=None, ip_range=None):
+    """Create a Podman network for egress control.
+
+    ``--disable-dns`` is always passed: netavark's Aardvark would otherwise
+    override the container-level ``--dns`` Cauldron points at the egress
+    gateway (spike S1).
+    """
+    args = ["network", "create", "--disable-dns"]
+    if internal:
+        args.append("--internal")
+    if subnet:
+        args.extend(["--subnet", subnet])
+    if gateway:
+        args.extend(["--gateway", gateway])
+    if ip_range:
+        args.extend(["--ip-range", ip_range])
+    args.append(network)
+    return _run(args)
+
+
+def network_remove(network):
+    """Remove a Podman network. Returns True on success."""
+    return _run(["network", "rm", network]).returncode == 0
+
+
+def run_gateway(name, image, networks, mounts=None, dns=None, publish=None):
+    """Create and start a detached egress gateway container.
+
+    The first entry of ``networks`` is primary and owns the default route
+    (spike S1), so callers list the outbound network first and the private
+    egress network (optionally with ``:ip=``) second. Mounts are
+    Cauldron-owned state files, relabelled ``:Z`` when SELinux is enabled.
+    """
+    args = ["run", "-d", "--name", name]
+    for network in networks:
+        args.extend(["--network", network])
+    if publish:
+        args.extend(["-p", publish])
+
+    selinux = _selinux_enabled()
+    for mount in mounts or []:
+        options = mount.get("options", "")
+        if selinux and "z" not in options.split(","):
+            options = f"{options},Z" if options else "Z"
+        spec = f"{mount['source']}:{mount['target']}"
+        if options:
+            spec = f"{spec}:{options}"
+        args.extend(["-v", spec])
+
+    for server in dns or []:
+        args.extend(["--dns", server])
+
+    args.append(image)
+    return _run(args)
+
+
+def probe_egress(network, image, url):
+    """Return True when a container on the network reaches url (a leak).
+
+    The throwaway container dials a literal address so the probe does not
+    depend on DNS; a failing curl means no raw egress, which is the outcome
+    enforce mode needs.
+    """
+    args = ["run", "--rm", "--network", network, image, "curl", "-sS"]
+    args.extend(["--connect-timeout", str(EGRESS_PROBE_TIMEOUT)])
+    args.extend(["--max-time", str(EGRESS_PROBE_TIMEOUT + 5), url])
+    return _run(args, quiet=True).returncode == 0
 
 
 def list_containers(all_containers=False):

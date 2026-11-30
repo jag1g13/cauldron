@@ -1,0 +1,663 @@
+"""Egress-control gateway control plane (FEAT05).
+
+Renders Squid/dnsmasq configuration from the effective ``[network]`` policy,
+owns the host CA and the per-project gateway container lifecycle, and
+computes the per-backend target settings (networks, DNS, proxy/CA env).
+The gateway container always runs on the host Podman regardless of the
+project's backend; the backend-specific enforcement transports live in the
+backend modules and the CLI that wires them together.
+"""
+
+import hashlib
+import ipaddress
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import warnings
+
+from cauldron import podman
+
+PROXY_PORT = 3128
+GATEWAY_PREFIX = "cauldron-egress"
+GATEWAY_IMAGE_FAMILY = "cauldron-egress"
+GATEWAY_CA_MOUNT = "/etc/cauldron-ca"
+TARGET_TRUST_MOUNT = "/etc/cauldron-egress"
+NO_PROXY_VALUE = "localhost,127.0.0.1,::1"
+SMOLVM_GUEST_GATEWAY = "100.96.0.1"
+PROBE_URL = "http://1.1.1.1/"
+DEFAULT_UPSTREAM_DNS = ("1.1.1.1", "8.8.8.8")
+SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+)
+
+
+def state_dir():
+    """Return the host-wide egress state directory."""
+    override = os.environ.get("CAULDRON_EGRESS_DIR")
+    if override:
+        return pathlib.Path(override).expanduser()
+    base = os.environ.get("XDG_DATA_HOME") or str(
+        pathlib.Path.home() / ".local" / "share"
+    )
+    return pathlib.Path(base) / "cauldron" / "egress"
+
+
+def ca_dir():
+    return state_dir() / "ca"
+
+
+def ca_crt_path():
+    return ca_dir() / "ca.crt"
+
+
+def trust_dir():
+    """Return the directory mounted into targets for CA trust."""
+    return state_dir() / "trust"
+
+
+def project_key(project_dir):
+    """Return the stable 12-hex state/naming key for a project directory."""
+    resolved = str(pathlib.Path(project_dir).resolve())
+    return hashlib.sha256(resolved.encode()).hexdigest()[:12]
+
+
+def project_state_dir(project_dir, key=None):
+    """Return the per-project gateway state directory."""
+    key = key or project_key(project_dir)
+    name = pathlib.Path(project_dir).resolve().name or "project"
+    return state_dir() / f"{name}-{key}"
+
+
+def gateway_names(key):
+    """Return the (container, network) names for a project key."""
+    return f"{GATEWAY_PREFIX}-{key}", f"{GATEWAY_PREFIX}-{key}-net"
+
+
+def subnet_for(key):
+    """Return the deterministic IPv4 plan derived from a project key."""
+    third = 1 + int(key, 16) % 250
+    net = ipaddress.IPv4Network(f"10.89.{third}.0/24")
+    return {
+        "subnet": str(net),
+        "gateway_ip": str(net[1]),
+        "container_ip": str(net[2]),
+        "ip_range": f"{net[32]}-{net[63]}",
+    }
+
+
+def published_port(key):
+    """Return the host loopback port the proxy is published on for smolvm."""
+    return 41000 + int(key, 16) % 2000
+
+
+def ensure_ca():
+    """Generate the host-wide CA once (openssl); return its directory."""
+    directory = ca_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    crt = directory / "ca.crt"
+    key = directory / "ca.key"
+    if crt.is_file() and key.is_file():
+        return directory
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:4096",
+            "-sha256",
+            "-days",
+            "3650",
+            "-nodes",
+            "-keyout",
+            str(key),
+            "-out",
+            str(crt),
+            "-subj",
+            "/CN=Cauldron Egress CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    key.chmod(0o600)
+    return directory
+
+
+def rotate_ca():
+    """Regenerate the host CA in place and refresh the trust bundle."""
+    directory = ca_dir()
+    for path in (directory / "ca.crt", directory / "ca.key"):
+        path.unlink(missing_ok=True)
+    ensure_ca()
+    return refresh_trust()
+
+
+def refresh_trust():
+    """Rebuild the target-facing trust directory; return it."""
+    ensure_ca()
+    directory = trust_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    ca = ca_crt_path().read_bytes()
+    (directory / "ca.crt").write_bytes(ca)
+    bundle = b"".join(
+        pathlib.Path(path).read_bytes()
+        for path in SYSTEM_CA_BUNDLES
+        if pathlib.Path(path).is_file()
+    )
+    (directory / "ca-bundle.crt").write_bytes(bundle + b"\n" + ca if bundle else ca)
+    return directory
+
+
+GATEWAY_DOCKERFILE = """FROM docker.io/library/debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \\
+        squid-openssl openssl dnsmasq curl \\
+    && rm -rf /var/lib/apt/lists/*
+COPY start.sh /usr/local/bin/start.sh
+ENTRYPOINT ["/usr/local/bin/start.sh"]
+"""
+
+GATEWAY_START_SH = """#!/bin/sh
+rm -f /tmp/squid.pid /run/squid.pid
+find /var/spool/squid \\( -name cycle -o -name 'squid-cache*.shm' -o -name lock \\) \\
+    -delete 2>/dev/null
+mkdir -p /var/spool/squid /var/spool/squid_ssba /var/log/squid
+chown -R proxy:proxy /var/spool/squid /var/spool/squid_ssba
+if grep -q '^sslcrtd_program ' /etc/squid/squid.conf; then
+    store=$(sed -n 's/^sslcrtd_program .* -s \\([^ ]*\\) .*/\\1/p' /etc/squid/squid.conf)
+    rm -rf "$store"
+fi
+squid -z -f /etc/squid/squid.conf >/dev/null 2>&1 || exit 1
+rm -f /tmp/squid.pid /run/squid.pid
+dnsmasq --conf-file=/etc/dnsmasq.conf
+exec squid -N -f /etc/squid/squid.conf
+"""
+
+
+def gateway_image_tag():
+    """Return the content-hashed tag of the gateway image."""
+    digest = hashlib.sha256((GATEWAY_DOCKERFILE + GATEWAY_START_SH).encode())
+    return f"{GATEWAY_IMAGE_FAMILY}:{digest.hexdigest()[:12]}"
+
+
+def gateway_build_dir():
+    return state_dir() / "gateway-build" / gateway_image_tag().split(":")[1]
+
+
+def ensure_gateway_image():
+    """Build the gateway image when absent; return its tag."""
+    tag = gateway_image_tag()
+    if podman.image_exists(tag):
+        return tag
+    context = gateway_build_dir()
+    context.mkdir(parents=True, exist_ok=True)
+    dockerfile = context / "Dockerfile"
+    dockerfile.write_text(GATEWAY_DOCKERFILE)
+    (context / "start.sh").write_text(GATEWAY_START_SH)
+    result = podman.build_image(tag, dockerfile, context)
+    if result.returncode != 0:
+        # Degraded builders (nested container networking) may only reach the
+        # network with the host network; retry once before failing.
+        result = podman.build_image(tag, dockerfile, context, build_network="host")
+    if result.returncode != 0:
+        raise RuntimeError(f"gateway image build failed:\n{result.stderr}")
+    return tag
+
+
+def _host_resolvers():
+    """Return the host's resolv.conf nameservers, or the built-in defaults."""
+    servers = []
+    try:
+        text = pathlib.Path("/etc/resolv.conf").read_text()
+    except OSError:
+        return list(DEFAULT_UPSTREAM_DNS)
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "nameserver":
+            servers.append(parts[1])
+    return servers or list(DEFAULT_UPSTREAM_DNS)
+
+
+def upstream_dns(policy):
+    """Return the gateway's upstream resolver addresses for a policy."""
+    return list(policy["dns"]) or _host_resolvers()
+
+
+def interception_available(policy, backend_type):
+    """Return True when TLS interception and method filtering can apply."""
+    if backend_type == "smolvm" and policy["mode"] == "enforce":
+        return False
+    return any(kind == "readonly" for kind in policy["allowed"].values())
+
+
+def effective_policy(policy, backend_type, warn=None):
+    """Return the policy as the backend can honour it.
+
+    smolvm enforce cannot route through the gateway (the hostname allowlist
+    refuses the gateway hop), so ``readonly`` degrades to ``open`` there.
+    """
+    if backend_type == "smolvm" and policy["mode"] == "enforce":
+        degraded = {domain: "open" for domain in policy["allowed"]}
+        if degraded != policy["allowed"]:
+            (warn or warnings.warn)(
+                "smolvm enforce cannot filter methods inside TLS; readonly "
+                "domains degrade to open"
+            )
+        return {**policy, "allowed": degraded}
+    return policy
+
+
+def allow_host_patterns(allowed):
+    """Map allowed domains onto smolvm ``--allow-host-pattern`` values."""
+    patterns = []
+    for domain in sorted(allowed):
+        if domain.startswith("."):
+            patterns += [domain[1:], f"*{domain}"]
+        else:
+            patterns.append(domain)
+    return patterns
+
+
+def render_squid_conf(policy, upstream, interception, header="", footer=""):
+    """Render squid.conf for a policy; header/footer are user overrides."""
+    open_domains = sorted(d for d, kind in policy["allowed"].items() if kind == "open")
+    readonly_domains = sorted(
+        d for d, kind in policy["allowed"].items() if kind == "readonly"
+    )
+
+    port = "http_port 3128"
+    if interception:
+        port += (
+            " ssl-bump generate-host-certificates=on"
+            f" cert={GATEWAY_CA_MOUNT}/ca.crt key={GATEWAY_CA_MOUNT}/ca.key"
+        )
+    lines = [
+        port,
+        "",
+        "acl SSL_ports port 443",
+        "acl Safe_ports port 80 443 8080 8443",
+        "acl GET_HEAD method GET HEAD",
+        "acl CONNECT method CONNECT",
+    ]
+    if open_domains:
+        lines.append("acl allowed_open dstdomain " + " ".join(open_domains))
+    if readonly_domains:
+        lines.append("acl allowed_readonly dstdomain " + " ".join(readonly_domains))
+    if interception:
+        lines += [
+            "",
+            "ssl_bump splice allowed_open",
+            "ssl_bump bump allowed_readonly",
+            "ssl_bump splice all",
+        ]
+    lines += [
+        "",
+        "http_access deny !Safe_ports",
+        "http_access deny CONNECT !SSL_ports",
+    ]
+    if header.strip():
+        lines += ["", "# squid-header.conf", header.strip()]
+    if open_domains:
+        lines.append("http_access allow allowed_open")
+    if readonly_domains:
+        lines += [
+            "http_access allow CONNECT allowed_readonly",
+            "http_access deny !GET_HEAD allowed_readonly",
+            "http_access allow allowed_readonly",
+        ]
+    lines.append("http_access deny all")
+    if footer.strip():
+        lines += ["", "# squid-footer.conf", footer.strip()]
+    lines += [
+        "",
+        "dns_nameservers " + " ".join(upstream),
+        "cache_mem 32 MB",
+        "logformat readabletime %tl %6tr %>a %Ss/%03>Hs %<st %rm %ru %[un %Sh/%<a %mt",
+        "access_log daemon:/var/log/squid/access.log readabletime",
+        "pid_filename /tmp/squid.pid",
+        "coredump_dir /var/spool/squid",
+        "pinger_enable off",
+    ]
+    if interception:
+        lines.append(
+            "sslcrtd_program /usr/lib/squid/security_file_certgen"
+            " -s /var/spool/squid/ssl_db -M 8MB"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def render_dnsmasq_conf(container_ip):
+    """Render dnsmasq.conf: every name resolves to the gateway (fake-IP)."""
+    return (
+        "\n".join(
+            [
+                "port=53",
+                "no-resolv",
+                f"address=/#/{container_ip}",
+                "user=root",
+                "pid-file=/tmp/dnsmasq.pid",
+                "bind-interfaces",
+            ]
+        )
+        + "\n"
+    )
+
+
+def read_override(directory, name):
+    """Return a user override file's contents, or "" when absent."""
+    path = pathlib.Path(directory) / name
+    return path.read_text() if path.is_file() else ""
+
+
+def policy_hash(policy, squid_conf, dnsmasq_conf):
+    """Return the desired-state hash for a rendered policy."""
+    blob = json.dumps(policy, sort_keys=True) + squid_conf + dnsmasq_conf
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def render_state(project_dir, policy, backend_type, warn=None):
+    """Render the desired gateway state for a project; return a spec dict."""
+    policy = effective_policy(policy, backend_type, warn)
+    key = project_key(project_dir)
+    container, network = gateway_names(key)
+    state = project_state_dir(project_dir, key)
+    interception = interception_available(policy, backend_type)
+    upstream = upstream_dns(policy)
+    header = read_override(state / "squid", "squid-header.conf")
+    footer = read_override(state / "squid", "squid-footer.conf")
+    squid_conf = render_squid_conf(policy, upstream, interception, header, footer)
+    dnsmasq_conf = render_dnsmasq_conf(subnet_for(key)["container_ip"])
+    steer_on_smolvm = backend_type == "smolvm" and policy["mode"] == "steer"
+    return {
+        "key": key,
+        "container": container,
+        "network": network,
+        "subnet": subnet_for(key),
+        "state_dir": state,
+        "image": gateway_image_tag(),
+        "policy": policy,
+        "interception": interception,
+        "dns": upstream,
+        "published_port": published_port(key) if steer_on_smolvm else None,
+        "squid_conf": squid_conf,
+        "dnsmasq_conf": dnsmasq_conf,
+        "hash": policy_hash(policy, squid_conf, dnsmasq_conf),
+        "backend_type": backend_type,
+    }
+
+
+def applied_hash(spec):
+    """Return the hash the running gateway was started under, or None."""
+    marker = spec["state_dir"] / "policy.hash"
+    return marker.read_text().strip() if marker.is_file() else None
+
+
+def reconcile(project_dir, policy, backend_type, warn=None):
+    """Render and deploy the gateway config; return the spec.
+
+    Files are written atomically and only when changed; ``spec["changed"]``
+    reports whether the deployed config differs from what was rendered, and
+    the caller restarts the gateway when it is True or the gateway is not
+    running.
+    """
+    spec = render_state(project_dir, policy, backend_type, warn)
+    state = spec["state_dir"]
+    (state / "squid").mkdir(parents=True, exist_ok=True)
+    (state / "logs").mkdir(parents=True, exist_ok=True)
+
+    changed = False
+    for name, text in (
+        (state / "squid" / "squid.conf", spec["squid_conf"]),
+        (state / "dnsmasq.conf", spec["dnsmasq_conf"]),
+    ):
+        current = name.read_text() if name.is_file() else None
+        if current != text:
+            tmp = name.with_name(name.name + ".new")
+            tmp.write_text(text)
+            tmp.replace(name)
+            changed = True
+
+    ensure_ca()
+    refresh_trust()
+    spec["image"] = ensure_gateway_image()
+    spec["changed"] = changed
+    return spec
+
+
+def ensure_network(spec):
+    """Create the private egress network when absent."""
+    if podman.network_exists(spec["network"]):
+        return
+    result = podman.network_create(
+        spec["network"],
+        internal=spec["policy"]["mode"] == "enforce",
+        subnet=spec["subnet"]["subnet"],
+        gateway=spec["subnet"]["gateway_ip"],
+        ip_range=spec["subnet"]["ip_range"],
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"egress network create failed: {result.stderr}")
+
+
+def start_gateway(spec):
+    """(Re)start the gateway container for a reconciled spec."""
+    ensure_network(spec)
+    if podman.container_exists(spec["container"]):
+        podman.remove_container(spec["container"], force=True)
+    state = spec["state_dir"]
+    mounts = [
+        {
+            "source": str(state / "squid" / "squid.conf"),
+            "target": "/etc/squid/squid.conf",
+            "options": "ro",
+        },
+        {
+            "source": str(state / "dnsmasq.conf"),
+            "target": "/etc/dnsmasq.conf",
+            "options": "ro",
+        },
+        {"source": str(state / "logs"), "target": "/var/log/squid", "options": "rw"},
+    ]
+    if spec["interception"]:
+        mounts.append(
+            {"source": str(ca_dir()), "target": GATEWAY_CA_MOUNT, "options": "ro"}
+        )
+    publish = None
+    if spec["published_port"]:
+        publish = f"127.0.0.1:{spec['published_port']}:{PROXY_PORT}"
+    result = podman.run_gateway(
+        name=spec["container"],
+        image=spec["image"],
+        networks=[
+            podman.DEFAULT_NETWORK,
+            f"{spec['network']}:ip={spec['subnet']['container_ip']}",
+        ],
+        mounts=mounts,
+        dns=spec["dns"],
+        publish=publish,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"egress gateway start failed: {result.stderr}")
+    (state / "policy.hash").write_text(spec["hash"] + "\n")
+    return result
+
+
+def stop_gateway(spec):
+    """Stop the gateway container if it is running."""
+    if podman.container_running(spec["container"]):
+        podman.stop_container(spec["container"])
+
+
+def remove_gateway(spec, purge_logs=False):
+    """Remove the gateway container and network; keep logs unless asked."""
+    if podman.container_exists(spec["container"]):
+        podman.remove_container(spec["container"], force=True)
+    if podman.network_exists(spec["network"]):
+        podman.network_remove(spec["network"])
+    if purge_logs:
+        shutil.rmtree(spec["state_dir"] / "logs", ignore_errors=True)
+
+
+def probe_raw_egress(spec):
+    """Return True when the private network leaks raw-IP egress (unsafe)."""
+    return podman.probe_egress(spec["network"], spec["image"], PROBE_URL)
+
+
+def _proxy_env(base_url):
+    """Return the proxy variables pointing at a gateway URL."""
+    env = {}
+    for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+        env[key] = base_url
+    env["no_proxy"] = NO_PROXY_VALUE
+    env["NO_PROXY"] = NO_PROXY_VALUE
+    return env
+
+
+def _ca_env():
+    """Return the CA-trust variables for the mounted trust directory."""
+    bundle = f"{TARGET_TRUST_MOUNT}/ca-bundle.crt"
+    return {
+        "SSL_CERT_FILE": bundle,
+        "REQUESTS_CA_BUNDLE": bundle,
+        "CURL_CA_BUNDLE": bundle,
+        "NODE_EXTRA_CA_CERTS": f"{TARGET_TRUST_MOUNT}/ca.crt",
+    }
+
+
+def target_settings(spec, backend_type):
+    """Return the transport and injection a target container needs.
+
+    ``networks``/``dns`` feed the Podman runtime; ``net_backend`` and
+    ``allow_hosts`` feed smolvm; ``env``/``mounts`` are the injected
+    settings (empty when ``inject_env`` is false).
+    """
+    policy = spec["policy"]
+    settings = {
+        "networks": None,
+        "dns": None,
+        "net_backend": None,
+        "allow_hosts": [],
+        "env": {},
+        "mounts": [],
+    }
+    if backend_type == "podman":
+        if policy["mode"] == "enforce":
+            settings["networks"] = [spec["network"]]
+        else:
+            settings["networks"] = [podman.DEFAULT_NETWORK, spec["network"]]
+        settings["dns"] = [spec["subnet"]["container_ip"]]
+        if policy["inject_env"]:
+            gateway = f"http://{spec['subnet']['container_ip']}:{PROXY_PORT}"
+            settings["env"].update(_proxy_env(gateway))
+            settings["env"].update(_ca_env())
+            settings["mounts"].append(
+                {
+                    "source": str(trust_dir()),
+                    "target": TARGET_TRUST_MOUNT,
+                    "options": "ro",
+                }
+            )
+    else:
+        # spike S2: guest -> host listeners only exist on the virtio-net
+        # backend, where 100.96.0.1:<port> lands on the host's loopback.
+        settings["net_backend"] = "virtio-net"
+        if policy["mode"] == "enforce":
+            # spike S3: the hostname allowlist refuses the gateway hop, so
+            # enforce is the smolvm-native filter with no injection.
+            settings["allow_hosts"] = allow_host_patterns(policy["allowed"])
+        elif policy["inject_env"]:
+            gateway = f"http://{SMOLVM_GUEST_GATEWAY}:{spec['published_port']}"
+            settings["env"].update(_proxy_env(gateway))
+            settings["env"].update(_ca_env())
+            settings["mounts"].append(
+                {
+                    "source": str(trust_dir()),
+                    "target": TARGET_TRUST_MOUNT,
+                    "options": "ro",
+                }
+            )
+    return settings
+
+
+def merge_injected_env(user_env, injected, warn):
+    """Overlay injected env over the user's, warning about overridden keys."""
+    for key, value in injected.items():
+        if key in user_env and user_env[key] != value:
+            warn(f"Egress injection overrides [env] {key!r}")
+        user_env[key] = value
+    return user_env
+
+
+def contradictory_options(policy, container_network, podman_socket, backend_type):
+    """Return (fatal message or None, warnings) for options that bypass policy."""
+    enforce = policy["mode"] == "enforce"
+    if enforce and podman_socket:
+        return (
+            'mode = "enforce" cannot be combined with [container] podman_socket = true',
+            [],
+        )
+    if enforce and backend_type == "podman" and container_network == "host":
+        return (
+            'mode = "enforce" cannot be combined with [container] network = "host"',
+            [],
+        )
+    warns = []
+    if not enforce and (
+        (backend_type == "podman" and container_network == "host") or podman_socket
+    ):
+        warns.append(
+            'steer mode is bypassed by [container] network = "host" / '
+            "podman_socket = true; processes may escape the gateway"
+        )
+    return None, warns
+
+
+def gateway_status(project_dir, policy, backend_type, warn=None):
+    """Return the state dict printed by ``cauldron egress status``."""
+    spec = render_state(project_dir, policy, backend_type, warn)
+    settings = target_settings(spec, backend_type)
+    applied = applied_hash(spec)
+    return {
+        "backend": backend_type,
+        "mode": spec["policy"]["mode"],
+        "container": spec["container"],
+        "network": spec["network"],
+        "gateway_running": podman.container_running(spec["container"]),
+        "network_exists": podman.network_exists(spec["network"]),
+        "image": spec["image"],
+        "image_exists": podman.image_exists(spec["image"]),
+        "allowed_open": sum(
+            1 for kind in spec["policy"]["allowed"].values() if kind == "open"
+        ),
+        "allowed_readonly": sum(
+            1 for kind in spec["policy"]["allowed"].values() if kind == "readonly"
+        ),
+        "readonly_requested": any(
+            kind == "readonly" for kind in policy["allowed"].values()
+        ),
+        "interception": spec["interception"],
+        "dns_injected": settings["dns"] is not None,
+        "proxy_address": (
+            f"http://{spec['subnet']['container_ip']}:{PROXY_PORT}"
+            if backend_type == "podman"
+            else (
+                f"http://{SMOLVM_GUEST_GATEWAY}:{spec['published_port']}"
+                if spec["published_port"]
+                else None
+            )
+        ),
+        "stale_policy": applied is not None and applied != spec["hash"],
+        "state_dir": str(spec["state_dir"]),
+    }
+
+
+def logs_path(project_dir):
+    """Return the host-side gateway access log path."""
+    return project_state_dir(project_dir) / "logs" / "access.log"
