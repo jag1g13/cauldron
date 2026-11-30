@@ -8,10 +8,15 @@ in `docs/spec/features/FEAT04-tasks.md`. No code in `src/` is changed here.
 ## Results
 
 - `RESULTS-s3-protocol-components.md` — S3 decision: 9P is viable; server
-  `hugelgupf/p9` (vendored Go binary, 9P2000.L) + client
+  `hugelgupf/p9` (vendored binary, 9P2000.L) + client
   `lun-4/homura guest/9pfuse` (vendored, patched for direct mount);
   kernel v9fs ruled out in smolvm guests; live guest↔host interop proven
   over TCP.
+- `RESULTS-control-channel.md` — S4: smolvm `--mount-socket` re-resolves the
+  host socket per connection (rotation invisible); agent death → EIO, never
+  a hang, and restart + remount heals; podman must bind the socket's parent
+  directory (socket-file bind silently pins a stale inode); ~53 MB/s
+  indicative throughput through the socket proxy.
 
 ## Reproducing S3
 

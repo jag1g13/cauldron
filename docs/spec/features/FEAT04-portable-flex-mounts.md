@@ -296,10 +296,10 @@ Design points:
 
 - **Serve the socket from its own directory and pass the directory.** A bind
   mount of a socket *file* pins the inode: if the agent ever recreates its
-  socket, the target keeps a dead endpoint. Mounting the socket's parent
-  directory makes inode rotation invisible. Whether smolvm's
-  `--mount-socket` proxy tolerates agent-side rotation is spike S4's first
-  question.
+  socket, the target keeps a dead endpoint (S4 confirmed this failure mode
+  live with podman). Mounting the socket's parent directory makes inode
+  rotation invisible; smolvm's `--mount-socket` re-resolves the host path
+  per connection, so rotation is visible there too (S4).
 - **Cauldron owns the agent lifecycle.** `up` starts the agent, `stop` and `rm`
   stop it; a supervisor restarts it if it crashes while the target runs.
 - **Cauldron owns the in-guest FUSE mount**, performed post-start, so the
@@ -399,8 +399,10 @@ conventions; the actionable breakdown lives in
 - ~~Which host-side server and FUSE client (S3)~~ — resolved by S3:
   `hugelgupf/p9` server + `homura guest/9pfuse` client, 9P2000.L, vendored
   (see `spike/flex-fuse/`).
-- Whether smolvm's `--mount-socket` re-resolves a recreated host socket, and
-  what a guest observes when the agent dies (S4).
+- ~~Whether smolvm's `--mount-socket` re-resolves a recreated host socket, and
+  what a guest observes when the agent dies (S4)~~ — resolved by S4: it
+  re-resolves per connection; a dead agent yields EIO (never a hang), and
+  restart + remount heals (see `spike/flex-fuse/RESULTS-control-channel.md`).
 - macOS / Podman Machine: can a host socket be passed into the guest at all
   (S4, when that backend lands).
 - FUSE-less future VM guests would need the native path or a third transport.

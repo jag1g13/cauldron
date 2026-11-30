@@ -108,12 +108,15 @@ start implementation tasks before the gates.
   - [x] 9P flavour (`9P2000` vs `9P2000.u`) and message-size implications.
   Deliverable: decision record naming server + client, or the custom
   protocol decision.
-- [ ] **S4 — control-channel semantics** (`spike/flex-fuse/`):
-  - [ ] podman: bind the socket's *parent directory* vs the socket file, and
+- [x] **S4 — control-channel semantics** (`spike/flex-fuse/`) — results in
+  `RESULTS-control-channel.md`: smolvm `--mount-socket` re-resolves the host
+  path per connection; in-flight ops get EIO (no hang); podman must bind the
+  parent directory (socket-file bind silently pins a stale inode).
+  - [x] podman: bind the socket's *parent directory* vs the socket file, and
     verify inode rotation (agent restart) is invisible to the target;
-  - [ ] smolvm: whether `--mount-socket` re-resolves a recreated host
+  - [x] smolvm: whether `--mount-socket` re-resolves a recreated host
     socket, or pins a stale endpoint;
-  - [ ] guest-side symptoms when the agent dies mid-session (EIO vs hang),
+  - [x] guest-side symptoms when the agent dies mid-session (EIO vs hang),
     and whether an in-flight operation blocks indefinitely.
   Deliverable: `RESULTS-control-channel.md`.
 - [ ] **S5 — FUSE in a rootless podman container** (`spike/flex-fuse/`):
