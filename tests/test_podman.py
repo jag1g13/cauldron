@@ -6,6 +6,7 @@ Argument-level behaviour is asserted through the recording fake (see
 tested directly.
 """
 
+import subprocess
 from unittest.mock import patch
 
 import pytest
@@ -1013,3 +1014,20 @@ def test_run_container_networks_override_and_dns(fake_podman):
     nets = [args[i + 1] for i, a in enumerate(args) if a == "--network"]
     assert nets == ["podman", "cauldron-egress-x-net"]
     assert args[args.index("--dns") + 1] == "10.89.7.2"
+
+
+def test_build_project_image_bakes_egress_ca(tmp_path):
+    ca = tmp_path / "ca.crt"
+    ca.write_text("CERT")
+    captured = {}
+
+    def capture_build(_tag, dockerfile, context, build_args=None, build_network=None):
+        captured["content"] = dockerfile.read_text()
+        captured["ca"] = (context / "egress-ca.crt").read_text()
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    with patch("cauldron.podman.build_image", side_effect=capture_build):
+        podman.build_project_image("cauldron-proj:latest", "1000", "1000", ca_cert=ca)
+    assert "COPY egress-ca.crt /etc/cauldron/egress-ca.crt" in captured["content"]
+    assert "update-ca-certificates" in captured["content"]
+    assert captured["ca"] == "CERT"

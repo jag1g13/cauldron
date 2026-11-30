@@ -387,21 +387,29 @@ def build_image(tag, dockerfile, context, build_args=None, build_network=None):
 
 
 def build_project_image(
-    tag, uid, gid, base_image=None, scripts=None, project_dir=None, build_network=None
+    tag,
+    uid,
+    gid,
+    base_image=None,
+    scripts=None,
+    project_dir=None,
+    build_network=None,
+    ca_cert=None,
 ):
     """Build the final project image and export it as a docker-save tar.
 
     The image is built with the host builder (base image supplied through the
     ``CAULDRON_BASE`` build argument) and then saved to :func:`image_tar_path`.
     ``build_network`` is an optional value for the builder's ``--network``
-    flag (for example ``host``).
+    flag (for example ``host``). ``ca_cert`` bakes the egress CA certificate
+    into the image.
     Returns the ``CompletedProcess`` of the (last) step; check ``returncode``.
     """
     base = base_image or BASE_IMAGE
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir = pathlib.Path(tmpdir)
         build_args = imagebuild.materialize_project_build(
-            tmpdir, uid, gid, base, scripts, project_dir
+            tmpdir, uid, gid, base, scripts, project_dir, ca_cert=ca_cert
         )
         result = _builder_build(
             tag,

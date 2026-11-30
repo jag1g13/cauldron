@@ -551,6 +551,7 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
             scripts=scripts,
             project_dir=project_dir,
             build_network=build_network,
+            ca_cert=egress.ca_crt_path() if egress_spec else None,
         )
         if not _build_ok(result):
             new_base = _recover_template_base(result, project_base, project_dir)
@@ -566,6 +567,7 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
                     scripts=scripts,
                     project_dir=project_dir,
                     build_network=build_network,
+                    ca_cert=egress.ca_crt_path() if egress_spec else None,
                 )
             if not _build_ok(result):
                 raise click.ClickException(

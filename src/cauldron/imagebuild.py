@@ -14,12 +14,18 @@ from cauldron import config
 CONTAINER_HOME = "/home/cauldron"
 
 
-def materialize_project_build(context, uid, gid, base, scripts, project_dir):
+def materialize_project_build(
+    context, uid, gid, base, scripts, project_dir, ca_cert=None
+):
     """Write the project-image Dockerfile and lifecycle scripts into ``context``.
 
     ``context`` is a directory that will be the build context. Returns the
     build-args dict to pass to the builder: ``CAULDRON_BASE`` always, plus
     ``CAULDRON_RUN_POST_BUILD`` when a ``post_build`` script is present.
+
+    When ``ca_cert`` names a certificate file (the egress CA), it is copied
+    into the image at ``/etc/cauldron/egress-ca.crt`` and installed into the
+    system trust store when the base image provides ``update-ca-certificates``.
     """
     context = pathlib.Path(context)
     scripts = scripts or {}
@@ -34,6 +40,17 @@ def materialize_project_build(context, uid, gid, base, scripts, project_dir):
         f"RUN mkdir -p /run/sshd /home/cauldron/.ssh /home/cauldron/.config && chown {uid}:{gid} /home/cauldron/.ssh /home/cauldron/.config && chmod 700 /home/cauldron/.ssh",
         f"ENV HOME={CONTAINER_HOME}",
     ]
+
+    if ca_cert:
+        (context / "egress-ca.crt").write_bytes(pathlib.Path(ca_cert).read_bytes())
+        lines += [
+            "COPY egress-ca.crt /etc/cauldron/egress-ca.crt",
+            "RUN chmod 644 /etc/cauldron/egress-ca.crt",
+            "RUN if [ -x /usr/sbin/update-ca-certificates ]; then "
+            "cp /etc/cauldron/egress-ca.crt "
+            "/usr/local/share/ca-certificates/cauldron-egress.crt && "
+            "update-ca-certificates >/dev/null 2>&1; fi",
+        ]
 
     hooks = []
     for hook, value in scripts.items():

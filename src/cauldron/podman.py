@@ -193,7 +193,14 @@ def build_image(tag, dockerfile, context, build_args=None, build_network=None):
 
 
 def build_project_image(
-    tag, uid, gid, base_image=None, scripts=None, project_dir=None, build_network=None
+    tag,
+    uid,
+    gid,
+    base_image=None,
+    scripts=None,
+    project_dir=None,
+    build_network=None,
+    ca_cert=None,
 ):
     """Build the final project image with the host user configured.
 
@@ -207,6 +214,7 @@ def build_project_image(
     as the final build step as the ``cauldron`` user. If an ``entrypoint`` hook
     is present, the image entrypoint is set to run it. ``build_network`` is an
     optional value for Podman's ``--network`` flag (for example ``host``).
+    ``ca_cert`` bakes the egress CA certificate into the image.
 
     Returns the ``subprocess.CompletedProcess``; check ``result.returncode``.
     """
@@ -215,7 +223,7 @@ def build_project_image(
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir = pathlib.Path(tmpdir)
         build_args = imagebuild.materialize_project_build(
-            tmpdir, uid, gid, base, scripts, project_dir
+            tmpdir, uid, gid, base, scripts, project_dir, ca_cert=ca_cert
         )
         return build_image(
             tag,
