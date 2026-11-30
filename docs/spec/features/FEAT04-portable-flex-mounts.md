@@ -283,7 +283,8 @@ host (Cauldron, unprivileged)
   |
   +- control channel passed into the target ONCE, at creation:
          podman : -v <agent-dir>:/run/cauldron (the directory, not the socket)
-                 plus --device /dev/fuse
+                 plus --device /dev/fuse and --cap-add sys_admin
+                 (S5: non-root mounts need the cap and fusermount3 in the image)
          smolvm : --mount-socket <agent-socket>:<guest path>
   |
   +- target

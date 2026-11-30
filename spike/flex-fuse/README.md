@@ -17,6 +17,10 @@ in `docs/spec/features/FEAT04-tasks.md`. No code in `src/` is changed here.
   a hang, and restart + remount heals; podman must bind the socket's parent
   directory (socket-file bind silently pins a stale inode); ~53 MB/s
   indicative throughput through the socket proxy.
+- `RESULTS-podman-fuse.md` — S5: non-root FUSE in a rootless podman
+  container PASSes with `--device /dev/fuse --cap-add sys_admin` plus
+  `fusermount3` + client in the image (any piece missing = fail); SELinux
+  sub-item deferred (no SELinux kernel here).
 
 ## Reproducing S3
 

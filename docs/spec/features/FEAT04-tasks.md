@@ -119,11 +119,15 @@ start implementation tasks before the gates.
   - [x] guest-side symptoms when the agent dies mid-session (EIO vs hang),
     and whether an in-flight operation blocks indefinitely.
   Deliverable: `RESULTS-control-channel.md`.
-- [ ] **S5 — FUSE in a rootless podman container** (`spike/flex-fuse/`):
-  - [ ] `--device /dev/fuse` plus `fusermount3`/client in a Debian base
+- [ ] **S5 — FUSE in a rootless podman container** (`spike/flex-fuse/`) —
+  results in `RESULTS-podman-fuse.md`: non-root mount PASSes with
+  `--device /dev/fuse --cap-add sys_admin` + `fusermount3` and the client in
+  the image; each piece alone fails (default caps lack `CAP_SYS_ADMIN`).
+  - [x] `--device /dev/fuse` plus `fusermount3`/client in a Debian base
     image performs a non-root FUSE mount successfully;
   - [ ] SELinux interaction (and whether `label=disable` is needed for the
-    control-channel mount only).
+    control-channel mount only). — blocked: no SELinux kernel in this
+    environment; needs a Fedora/RHEL host (same bucket as S2).
   Deliverable: `RESULTS-podman-fuse.md`.
 - [ ] **S6 — end-to-end proof** (`spike/flex-fuse/`): on a real smolvm machine
   and a real rootless container:
@@ -143,8 +147,9 @@ start implementation tasks before the gates.
   served from an owned `0700` directory; pluggable protocol per S3.
 - [ ] Agent supervision: `up` starts, `stop`/`rm` stop, crash-restart with
   in-guest remount; documented I/O-error remedy.
-- [ ] Creation-time wiring: podman `-v <agent-dir>` + `--device /dev/fuse`;
-  smolvm `--mount-socket`; `machine create --init` for first-boot `/dev/fuse`
+- [ ] Creation-time wiring: podman `-v <agent-dir>` + `--device /dev/fuse` +
+  `--cap-add sys_admin` (S5: both needed for non-root mounts); smolvm
+  `--mount-socket`; `machine create --init` for first-boot `/dev/fuse`
   setup only.
 - [ ] Post-start in-guest FUSE mount driven by Cauldron (podman exec /
   machine exec), not user scripts.
