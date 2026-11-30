@@ -527,6 +527,8 @@ def run_container(
     entrypoint=False,
     nested=False,
     network=None,
+    net_backend=None,
+    allow_hosts=None,
 ):
     """Create and start a named machine from the built image tar.
 
@@ -538,6 +540,10 @@ def run_container(
     ``--mount-socket``, directories through virtiofs ``-v`` (honouring
     ``ro``), and anything else (plain files, missing paths) is skipped with
     a warning, as virtiofs cannot share them.
+    ``net_backend`` selects smolvm's ``--net-backend`` (egress steer needs
+    ``virtio-net`` for guest-reachable host listeners, spike S2).
+    ``allow_hosts`` is a list of ``--allow-host-pattern`` values enforcing
+    smolvm's native hostname allowlist (spike S3).
 
     Returns the ``CompletedProcess`` of the start; check ``returncode``.
     """
@@ -547,6 +553,10 @@ def run_container(
     args.extend(["-I", str(tar)])
     args.extend(["--label", f"{PROJECT_LABEL}={project_dir}"])
     args.append("--net")
+    if net_backend:
+        args.extend(["--net-backend", net_backend])
+    for pattern in allow_hosts or []:
+        args.extend(["--allow-host-pattern", pattern])
     if nested:
         args.append("--nested")
     args.extend(["-u", f"{uid}:{gid}"])

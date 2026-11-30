@@ -116,6 +116,42 @@ def test_run_container_with_nested_exposes_guest_kvm(fake_smolvm):
     assert "--nested" in create_call
 
 
+def test_run_container_passes_net_backend(fake_smolvm):
+    fake_smolvm.respond(["machine", "create"], returncode=0)
+    smolvm.run_container(
+        "cauldron-foo",
+        "img:latest",
+        "/p",
+        "/p",
+        1000,
+        1000,
+        net_backend="virtio-net",
+    )
+    create_call = next(c for c in fake_smolvm.calls() if c[:2] == ["machine", "create"])
+    index = create_call.index("--net-backend")
+    assert create_call[index + 1] == "virtio-net"
+
+
+def test_run_container_passes_allow_host_patterns(fake_smolvm):
+    fake_smolvm.respond(["machine", "create"], returncode=0)
+    smolvm.run_container(
+        "cauldron-foo",
+        "img:latest",
+        "/p",
+        "/p",
+        1000,
+        1000,
+        allow_hosts=["example.com", "*.example.com"],
+    )
+    create_call = next(c for c in fake_smolvm.calls() if c[:2] == ["machine", "create"])
+    flags = [
+        create_call[i + 1]
+        for i, arg in enumerate(create_call)
+        if arg == "--allow-host-pattern"
+    ]
+    assert flags == ["example.com", "*.example.com"]
+
+
 def test_image_tar_path_uses_override_dir_and_sanitizes(tmp_path, monkeypatch):
     monkeypatch.setenv("CAULDRON_SMOLTAR_DIR", str(tmp_path / "tar"))
     path = smolvm.image_tar_path("docker.io/library/debian:trixie-slim")
