@@ -123,18 +123,21 @@ def _check_fuse_prerequisites(cfg, rt):
         raise click.ClickException(str(exc)) from exc
 
     if rt.container_running(container):
-        click.echo("Checking target fuse prerequisites... ", nl=False)
-        if (
-            rt.exec_check(container, ["test", "-e", "/dev/fuse"])
-            and rt.exec_check(container, ["sh", "-c", "command -v fusermount3"])
-        ):
+        click.echo("Checking target /dev/fuse... ", nl=False)
+        if rt.exec_check(container, ["test", "-e", "/dev/fuse"]):
             click.echo("ok")
         else:
             click.echo("failed")
             raise click.ClickException(
-                "the fuse transport needs /dev/fuse and fusermount3 in the "
-                "target image (the FUSE client itself is injected by "
-                "Cauldron); add them to the image and rebuild"
+                "the fuse transport needs /dev/fuse in the target; enable it "
+                "(podman passes --device /dev/fuse; smolvm guests have it in "
+                "the kernel — verify the image is not stripping it)"
+            )
+        if not rt.exec_check(container, ["sh", "-c", "command -v fusermount3"]):
+            click.echo(
+                "warning: fusermount3 not found in the target; the injected "
+                "client mounts directly as root, so this only matters if the "
+                "direct mount ever fails"
             )
 
 

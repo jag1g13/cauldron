@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"reflect"
@@ -604,8 +605,11 @@ func MountFUSE(mountpoint string, client *P9Client) (*fuse.Server, error) {
 			FsName:        "9pfuse",
 			DisableXAttrs: true,
 			Debug:         false,
-			// Spike: guest runs this as root and has no fusermount helper.
+			// Cauldron runs this as root; the target's workload user needs
+			// access to the mount, so allow_other is required. DirectMount
+			// bypasses the (often absent) fusermount3 helper.
 			DirectMount: true,
+			Options:     []string{"allow_other"},
 		},
 		// Enable write-through caching
 		NullPermissions: true,
@@ -621,9 +625,10 @@ func MountFUSE(mountpoint string, client *P9Client) (*fuse.Server, error) {
 	return server, nil
 }
 
-// p9errno maps a 9P error onto a FUSE errno. The p9 library returns
-// linux.Errno (a distinct integer type) for server-side errors, so plain
-// errors.As on syscall.Errno misses them; unrecognised errors map to def.
+// p9errno maps a 9P error onto a FUSE errno. The p9 library returns its own
+// linux.Errno (a distinct integer type, unexported) for server-side errors,
+// often wrapped with %w, so errors.As on syscall.Errno misses it; walk the
+// unwrap chain for any integer-typed error. Unrecognised errors map to def.
 func p9errno(err error, def syscall.Errno) syscall.Errno {
 	if err == nil {
 		return 0
@@ -631,11 +636,13 @@ func p9errno(err error, def syscall.Errno) syscall.Errno {
 	if e, ok := err.(syscall.Errno); ok {
 		return e
 	}
-	v := reflect.ValueOf(err)
-	switch v.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return syscall.Errno(v.Int())
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		v := reflect.ValueOf(e)
+		switch v.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+			return syscall.Errno(v.Int())
+		}
 	}
 	return def
 }

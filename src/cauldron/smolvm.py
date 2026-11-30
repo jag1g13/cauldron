@@ -1005,11 +1005,14 @@ def flex_fuse_mounts(container):
         flexfuse.prime_socket(container)
     except OSError as exc:
         # AF_UNIX paths cap at 108 bytes; a deep data home disables the fuse
-        # transport rather than failing the whole start.
-        warnings.warn(
-            f"fuse transport unavailable (agent socket path rejected: {exc}); "
-            "use --via native or set a shorter XDG_DATA_HOME"
-        )
+        # transport rather than failing the whole start. Only meaningful to
+        # warn when a fuse mount is actually in use (native-only projects
+        # never touch the transport; a later --via fuse reports its own error).
+        if flexfuse.transport_in_use(container):
+            warnings.warn(
+                f"fuse transport unavailable (agent socket path rejected: {exc}); "
+                "use --via native or set a shorter XDG_DATA_HOME"
+            )
         return []
     return [
         {

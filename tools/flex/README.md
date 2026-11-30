@@ -31,8 +31,11 @@ local patches below. Both pin exact dependency versions via `go.mod` +
    (0600).
 4. `fuse.go` — `p9errno()` propagates real 9P errnos (EROFS, ENOENT, EACCES,
    …) to FUSE instead of flattening every server error to `EIO`; the p9
-   library returns its own `linux.Errno` integer type, which a plain
-   `errors.As` on `syscall.Errno` misses.
+   library returns its own `linux.Errno` integer type (unexported, often
+   `%w`-wrapped), which a plain `errors.As` on `syscall.Errno` misses, so
+   the unwrap chain is walked for any integer-typed error.
+5. `fuse.go` — `Options: ["allow_other"]`: the client mounts as root inside
+   the target and the workload user must reach the mount.
 
 ## Re-vendoring / updating
 

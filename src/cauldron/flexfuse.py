@@ -159,6 +159,23 @@ def ensure_layout(container):
     client_dir(container).chmod(0o755)
 
 
+def transport_in_use(container):
+    """True when the manifest already routes a mount over the fuse transport.
+
+    Used to decide whether a creation-time fuse prerequisite failure is worth
+    warning about: native-only projects never exercise the fuse path, so a
+    disabled transport there is not a problem the user needs to hear about
+    (and a later ``--via fuse`` mount surfaces the error on its own).
+    """
+    from cauldron import flexmounts
+
+    try:
+        entries = flexmounts.load_manifest(container)
+    except ValueError:
+        return True  # malformed manifest: let the warning surface
+    return any(e.get("via") == flexmounts.FUSE for e in entries)
+
+
 def prime_socket(container):
     """Bind a placeholder socket so creation-time wiring sees a socket path.
 

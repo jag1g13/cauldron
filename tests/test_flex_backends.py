@@ -4,6 +4,7 @@ import itertools
 import os
 import pathlib
 import shutil
+import warnings
 
 import pytest
 
@@ -143,6 +144,41 @@ def test_smolvm_flex_fuse_mounts_primes_socket(flex_home):
     assert flexfuse.agent_socket("c1").is_socket()
 
 
+def test_smolvm_flex_fuse_mounts_silent_when_native_only(flex_home, monkeypatch):
+    """A rejected socket path is not warned about when no mount uses fuse."""
+
+    def boom(container):
+        raise OSError("AF_UNIX path too long")
+
+    monkeypatch.setattr(flexfuse, "prime_socket", boom)
+    flexmounts.save_manifest(
+        "c1", [{"name": "d", "source": "/x", "read_only": False}]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert smolvm.flex_fuse_mounts("c1") == []
+
+
+def test_smolvm_flex_fuse_mounts_warns_when_fuse_in_use(flex_home, monkeypatch):
+    """With a fuse entry present, the same failure must be surfaced."""
+
+    def boom(container):
+        raise OSError("AF_UNIX path too long")
+
+    monkeypatch.setattr(flexfuse, "prime_socket", boom)
+    flexmounts.save_manifest("c1", [_entry()])
+    with pytest.warns(UserWarning, match="fuse transport unavailable"):
+        assert smolvm.flex_fuse_mounts("c1") == []
+
+
+def test_flexfuse_transport_in_use_reads_manifest(flex_home):
+    assert flexfuse.transport_in_use("c1") is False
+    flexmounts.save_manifest("c1", [{"name": "d", "source": "/x", "read_only": False}])
+    assert flexfuse.transport_in_use("c1") is False
+    flexmounts.save_manifest("c1", [_entry()])
+    assert flexfuse.transport_in_use("c1") is True
+
+
 def test_smolvm_entry_added_shares_links_and_starts(flex_home, monkeypatch):
     calls = []
     state = {"mounted": False}
@@ -226,7 +262,7 @@ def test_check_fuse_prerequisites_reports(flex_home, monkeypatch, capsys):
     monkeypatch.setattr(flexbuild, "ensure_binaries", lambda: (None, None))
     cli._check_fuse_prerequisites({"container": {}}, Rt())
     out = capsys.readouterr().out
-    assert "flex agent binaries" in out and "fuse prerequisites" in out
+    assert "flex agent binaries" in out and "/dev/fuse" in out
     assert "failed" not in out
 
 
@@ -249,7 +285,7 @@ def test_check_fuse_prerequisites_missing_dev_fuse(flex_home, monkeypatch, capsy
         lambda c: [{"name": "x", "source": "/x", "read_only": False, "via": "fuse"}],
     )
     monkeypatch.setattr(flexbuild, "ensure_binaries", lambda: (None, None))
-    with pytest.raises(click.ClickException, match="fusermount3"):
+    with pytest.raises(click.ClickException, match="/dev/fuse"):
         cli._check_fuse_prerequisites({"container": {}}, Rt())
 
 

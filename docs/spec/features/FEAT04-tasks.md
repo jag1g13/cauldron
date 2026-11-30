@@ -171,9 +171,8 @@ implementation trigger — a backend needing it — still stands.
 - [ ] Post-start in-guest FUSE mount driven by Cauldron (podman exec /
   machine exec), injected client started detached (`setsid`), not user
   scripts.
-- [ ] `cauldron check` verification of image requirements (`fusermount3`,
-  `/dev/fuse`) with actionable remedies (client is injected, not an image
-  requirement).
+- [ ] `cauldron check` verification of image requirements (`/dev/fuse`;
+  `fusermount3` warned only, as the injected root client mounts directly).
 - [ ] Shared-layer dispatch to the FUSE transport for backends that have no
   native hot-mount but are socket-capable.
 - [ ] Tests per the part 2 testing-requirements section of the spec;

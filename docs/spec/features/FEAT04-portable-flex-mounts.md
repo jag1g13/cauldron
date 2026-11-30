@@ -344,10 +344,11 @@ Design points:
   custom protocol is needed. No shared code may depend on the choice.
 - **Image requirements are explicit, verified, not silent — and minimal.**
   The FUSE client binary is **injected by Cauldron** (from the shared flex
-  directory, executed detached in the target); target images need only
-  `fusermount3` and a usable `/dev/fuse`. `cauldron check` verifies those
-  two when a fuse-via mount exists, and fails with the remedy rather than
-  auto-installing. (Amended from the original client-in-image plan: the
+  directory, executed detached as root in the target with
+  `allow_other`), so target images need only a usable `/dev/fuse`;
+  `cauldron check` verifies it and warns (does not fail) when
+  `fusermount3` is absent, since the non-root fallback is the only path
+  that needs it. (Amended from the original client-in-image plan: the
   spike showed injection works on both backends and spares every user
   image from bundling a Cauldron-vendored binary.)
 - **Wiring is unconditional.** Containers and machines are created with the
