@@ -147,40 +147,39 @@ implementation trigger — a backend needing it — still stands.
 
 ### Implementation (gates cleared 2026-11-30; trigger met — testable transport + single-file mounts)
 
-- [ ] Transport selection: `[container] flex_transport = "native"|"fuse"`
+- [x] Transport selection: `[container] flex_transport = "native"|"fuse"`
   (default native) + `cauldron mount --via native|fuse`; `via` and `kind`
   (dir|file) recorded in the manifest entry; mixed-transport dispatch in
   the shared layer; file sources with `via=native` refused with the
   `--via fuse` remedy; `mounts` shows transport and kind.
-- [ ] Vendored components under `tools/flex/` (agent + 9pfuse client,
+- [x] Vendored components under `tools/flex/` (agent + 9pfuse client,
   licences + provenance + local patches: `DirectMount`, `unix://` dial,
   `-log`, errno propagation, file exports) + on-demand `go build` into
   `~/.cache/cauldron/flex/` cached by source hash, actionable error when
   Go is missing.
-- [ ] Host-side agent with per-export ro/rw, containment, access log;
+- [x] Host-side agent with per-export ro/rw, containment, access log;
   served from an owned `0700` directory (socket `0777`); consumes the
   Cauldron manifest directly (re-read per operation).
-- [ ] Agent supervision: `up` starts, `stop`/`rm` stop, crash-restart with
+- [x] Agent supervision: `up` starts, `stop`/`rm` stop, crash-restart with
   in-guest remount; documented I/O-error remedy.
-  in-guest remount; documented I/O-error remedy.
-- [ ] Creation-time wiring, unconditional: podman `-v <flex-dir>:/run/cauldron`
+- [x] Creation-time wiring, unconditional: podman `-v <flex-dir>:/run/cauldron`
   + `--device /dev/fuse` + `--cap-add sys_admin` (S5: both needed for
   non-root mounts); smolvm `--mount-socket` + runtime share of the flex
   `bin/` dir for the injected client; `machine create --init` for
   first-boot `/dev/fuse` setup only.
-- [ ] Post-start in-guest FUSE mount driven by Cauldron (podman exec /
+- [x] Post-start in-guest FUSE mount driven by Cauldron (podman exec /
   machine exec), injected client started detached (`setsid`), not user
   scripts.
-- [ ] `cauldron check` verification of image requirements (`/dev/fuse`;
+- [x] `cauldron check` verification of image requirements (`/dev/fuse`;
   `fusermount3` warned only, as the injected root client mounts directly).
-- [ ] Shared-layer dispatch to the FUSE transport for backends that have no
+- [x] Shared-layer dispatch to the FUSE transport for backends that have no
   native hot-mount but are socket-capable.
-- [ ] Tests per the part 2 testing-requirements section of the spec;
+- [x] Tests per the part 2 testing-requirements section of the spec;
   integration tests skip cleanly when facilities are absent.
 
 ### Documentation
 
-- [ ] Security documentation: agent threat model, containment, audit log
+- [x] Security documentation: agent threat model, containment, audit log
   location and privacy note.
-- [ ] `docs/spec/config.md` + `README.md` image-requirements and
+- [x] `docs/spec/config.md` + `README.md` image-requirements and
   transport-selection notes.
