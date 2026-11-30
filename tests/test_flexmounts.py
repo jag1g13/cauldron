@@ -407,3 +407,163 @@ def test_cleanup_tolerates_malformed_manifest_and_backend_errors(flex_home, sour
 def test_cleanup_missing_flex_dir_is_noop(flex_home, fake_backend):
     flexmounts.cleanup("nobody")
     assert fake_backend.cleanups == []
+
+
+# ---------------------------------------------------------------------------
+# fuse transport dispatch
+# ---------------------------------------------------------------------------
+
+
+class FakeFuse:
+    """A recording stand-in for cauldron.flexfuse."""
+
+    def __init__(self):
+        self.added = []
+        self.removed = []
+        self.reapplied = []
+        self.cleaned = False
+        self.active = True
+        self.add_error = None
+
+    def mount_add(self, container, entry, target):
+        if self.add_error:
+            raise RuntimeError(self.add_error)
+        self.added.append((container, entry["name"], entry.get("kind", "dir")))
+        rt = backend._current
+        if not rt.container_running(container):
+            return flexmounts.DEFERRED
+        return flexmounts.APPLIED
+
+    def mount_remove(self, container, entry):
+        self.removed.append(entry["name"])
+
+    def reapply(self, container, entries, warn):
+        self.reapplied.append([e["name"] for e in entries])
+
+    def mount_active(self, container, entry):
+        return self.active
+
+    def cleanup(self, container):
+        self.cleaned = True
+
+
+@pytest.fixture
+def fake_fuse(monkeypatch):
+    import importlib
+
+    importlib.import_module("cauldron.flexfuse")
+    fake = FakeFuse()
+    monkeypatch.setattr("cauldron.flexfuse", fake)
+    return fake
+
+
+@pytest.fixture
+def source_file(tmp_path):
+    source = tmp_path / "single.conf"
+    source.write_text("a = 1\n")
+    return source
+
+
+def test_add_mount_file_via_native_is_refused(flex_home, fake_backend, source_file):
+    with pytest.raises(ValueError) as excinfo:
+        flexmounts.add_mount("c1", source_file, via=flexmounts.NATIVE)
+    assert "fuse" in str(excinfo.value)
+
+
+def test_add_mount_missing_source_is_file_not_found(flex_home, fake_backend, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        flexmounts.add_mount("c1", tmp_path / "nope")
+
+
+def test_add_mount_file_via_fuse_records_kind(
+    flex_home, fake_backend, fake_fuse, source_file
+):
+    entry, outcome = flexmounts.add_mount(
+        "c1", source_file, via=flexmounts.FUSE
+    )
+    assert outcome == "applied"
+    assert entry["kind"] == "file" and entry["via"] == "fuse"
+    assert fake_fuse.added == [("c1", "single.conf", "file")]
+    assert fake_backend.added == []
+    text = flexmounts.manifest_path("c1").read_text()
+    assert 'via = "fuse"' in text and 'kind = "file"' in text
+
+
+def test_add_mount_dir_via_fuse(flex_home, fake_backend, fake_fuse, source_dir):
+    entry, outcome = flexmounts.add_mount("c1", source_dir, via=flexmounts.FUSE)
+    assert outcome == "applied"
+    assert "kind" not in entry and entry["via"] == "fuse"
+    assert fake_backend.added == []
+
+
+def test_add_mount_fuse_deferred_when_stopped(
+    flex_home, fake_backend, fake_fuse, source_dir
+):
+    fake_backend.running = False
+    entry, outcome = flexmounts.add_mount("c1", source_dir, via=flexmounts.FUSE)
+    assert outcome == "deferred"
+    assert fake_fuse.added == [("c1", "data", "dir")]
+
+
+def test_add_mount_fuse_rollback_on_manifest_failure(
+    flex_home, fake_backend, fake_fuse, source_dir, monkeypatch
+):
+    def boom(container, entries):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(flexmounts, "save_manifest", boom)
+    with pytest.raises(RuntimeError):
+        flexmounts.add_mount("c1", source_dir, via=flexmounts.FUSE)
+    assert fake_fuse.removed == ["data"]
+
+
+def test_remove_mount_fuse_dispatches(
+    flex_home, fake_backend, fake_fuse, source_dir
+):
+    flexmounts.add_mount("c1", source_dir, via=flexmounts.FUSE)
+    entry = flexmounts.remove_mount("c1", "data")
+    assert entry["via"] == "fuse"
+    assert fake_fuse.removed == ["data"]
+    assert fake_backend.removed == []
+
+
+def test_list_mounts_mixed_transports(flex_home, fake_backend, fake_fuse, source_dir, tmp_path):
+    native = tmp_path / "native-src"
+    native.mkdir()
+    flexmounts.add_mount("c1", native)
+    flexmounts.add_mount("c1", source_dir, via=flexmounts.FUSE)
+    fake_backend.live = {"native-src": True}
+    rows = {r["name"]: r for r in flexmounts.list_mounts("c1")}
+    assert rows["native-src"]["active"] is True
+    assert "via" not in rows["native-src"] or rows["native-src"].get("via") == "native"
+    assert rows["data"]["active"] is True
+    assert rows["data"]["via"] == "fuse"
+    fake_fuse.active = False
+    rows = {r["name"]: r for r in flexmounts.list_mounts("c1")}
+    assert rows["data"]["active"] is False
+    assert rows["data"]["reason"] == "not mounted"
+
+
+def test_list_mounts_fuse_source_missing(flex_home, fake_backend, fake_fuse, source_file):
+    flexmounts.add_mount("c1", source_file, via=flexmounts.FUSE)
+    source_file.unlink()
+    rows = {r["name"]: r for r in flexmounts.list_mounts("c1")}
+    assert rows["single.conf"]["active"] is False
+    assert rows["single.conf"]["reason"] == "source missing"
+
+
+def test_reapply_splits_by_transport(flex_home, fake_backend, fake_fuse, source_dir, tmp_path):
+    native = tmp_path / "native-src"
+    native.mkdir()
+    flexmounts.add_mount("c1", native)
+    flexmounts.add_mount("c1", source_dir, via=flexmounts.FUSE)
+    warnings_seen = []
+    flexmounts.reapply("c1", warn=warnings_seen.append)
+    assert fake_backend.reapplied == [["native-src"]]
+    assert fake_fuse.reapplied == [["data"]]
+
+
+def test_cleanup_stops_agent_always(flex_home, fake_backend, fake_fuse, source_dir):
+    flexmounts.add_mount("c1", source_dir)
+    flexmounts.cleanup("c1", warn=lambda msg: None)
+    assert fake_fuse.cleaned is True

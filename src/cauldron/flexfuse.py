@@ -1,0 +1,238 @@
+"""Fuse-over-socket flex transport (FEAT04 part 2).
+
+The shared layer (:mod:`cauldron.flexmounts`) owns the manifest; this module
+owns everything fuse-specific: the host agent lifecycle (started on demand,
+one per container, serving the manifest over 9P2000.L) and the single
+in-target FUSE mount at ``/run/cauldron-flex`` through which exports appear
+at ``/home/cauldron/mounts/<rw|ro>/<name>`` (a symlink per export, managed
+by the backend hooks below).
+
+Because the agent re-reads the manifest per operation, adding or removing
+an export is a manifest edit plus (first mount only) establishing the
+in-guest FUSE mount. Backends provide the target-specific hooks:
+
+- ``flex_fuse_entry_added(container, entry)`` — ensure the in-guest mount
+  is live and create the export's symlink;
+- ``flex_fuse_entry_removed(container, entry)`` — drop the export's symlink;
+- ``flex_fuse_mount_active(container, entry)`` — cheap liveness answer;
+- ``flex_fuse_cleanup(container)`` — stop the agent and drop target-side
+  state.
+
+The two Go components are built on demand by :mod:`cauldron.flexbuild`; a
+missing Go toolchain surfaces as an actionable ``FlexBuildError``.
+"""
+
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import time
+
+from cauldron import flexbuild
+
+# Guest paths (part 2 contract). The FUSE client mounts the agent's rw/
+# and ro/ trees here; exports are symlinked from the two-root layout into
+# it, so native and fuse entries coexist without shadowing each other.
+FUSE_MNT = "/run/cauldron-flex"
+# Podman binds the container-side host flex directory here; the injected
+# client binary lives in its bin/ subdirectory.
+AGENT_BIND = "/run/cauldron"
+CLIENT_PATH = f"{AGENT_BIND}/bin/9pfuse"
+# smolvm receives the agent socket as a virtiofs unix socket at this path.
+GUEST_SOCKET_SMOLVM = "/run/cauldron-agent.sock"
+
+
+def _flex_backend():
+    from cauldron import backend
+
+    return backend.active()
+
+
+def agent_dir(container):
+    """Return the container's 0700 agent directory (socket, audit, pid)."""
+    from cauldron import flexmounts
+
+    return flexmounts.flex_root(container) / "agent"
+
+
+def agent_socket(container):
+    return agent_dir(container) / "agent.sock"
+
+
+def agent_pidfile(container):
+    return agent_dir(container) / "agent.pid"
+
+
+def audit_log(container):
+    from cauldron import flexmounts
+
+    return flexmounts.flex_root(container) / "agent.log"
+
+
+def client_dir(container):
+    """Host directory injected into the target holding the client binary."""
+    from cauldron import flexmounts
+
+    return flexmounts.flex_root(container) / "bin"
+
+
+def _hook(rt, name, container, *args):
+    hook = getattr(rt, name, None)
+    if hook is None:
+        raise RuntimeError(
+            "The active backend does not support the fuse transport; "
+            "use --via native or update cauldron."
+        )
+    return hook(container, *args)
+
+
+def mount_add(container, entry, target):
+    """Register a fuse export; returns APPLIED or DEFERRED."""
+    from cauldron import flexmounts
+
+    rt = _flex_backend()
+    if not rt.container_running(container):
+        return flexmounts.DEFERRED
+    ensure_ready(container)
+    _hook(rt, "flex_fuse_entry_added", container, entry)
+    return flexmounts.APPLIED
+
+
+def mount_remove(container, entry):
+    """Drop a fuse export (the manifest edit itself is the shared layer's)."""
+    rt = _flex_backend()
+    if rt.container_running(container):
+        _hook(rt, "flex_fuse_entry_removed", container, entry)
+
+
+def reapply(container, entries, warn):
+    """Re-establish fuse mounts post-start (agent + in-guest mount + links)."""
+    rt = _flex_backend()
+    if not rt.container_running(container):
+        warn("Fuse flex mounts deferred: target is not running.")
+        return
+    try:
+        ensure_ready(container)
+        for entry in entries:
+            _hook(rt, "flex_fuse_entry_added", container, entry)
+    except Exception as exc:
+        warn(f"Fuse flex mount re-apply failed: {exc}")
+
+
+def mount_active(container, entry):
+    """Cheap liveness answer for `cauldron mounts`."""
+    try:
+        rt = _flex_backend()
+        if not rt.container_running(container):
+            return False
+        if not agent_alive(container):
+            return False
+        return bool(_hook(rt, "flex_fuse_mount_active", container, entry))
+    except Exception:
+        return False
+
+
+def cleanup(container):
+    """Stop the agent (called by `cauldron rm`; rmtree is the shared layer's)."""
+    stop_agent(container)
+
+
+def ensure_ready(container):
+    """Build binaries if needed and make sure the agent serves the manifest."""
+    ensure_layout(container)
+    agent_binary, client_binary = flexbuild.ensure_binaries()
+    _inject_client(container, client_binary)
+    if not agent_alive(container):
+        start_agent(container, agent_binary)
+
+
+def ensure_layout(container):
+    """Create the agent directory (0700) and injected client dir (0755)."""
+    d = agent_dir(container)
+    d.mkdir(parents=True, exist_ok=True)
+    d.chmod(0o700)
+    client_dir(container).mkdir(parents=True, exist_ok=True)
+    client_dir(container).chmod(0o755)
+
+
+def _inject_client(container, client_binary):
+    """Copy the built client into the per-target shared directory."""
+    target = client_dir(container) / "9pfuse"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_file() and target.stat().st_size == client_binary.stat().st_size:
+        return
+    shutil.copyfile(client_binary, target)
+    target.chmod(0o755)
+
+
+def agent_alive(container):
+    """True if a live agent accepts connections on its unix socket."""
+    sock = agent_socket(container)
+    if not sock.is_socket():
+        return False
+    try:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(2.0)
+        conn.connect(str(sock))
+        conn.close()
+        return True
+    except OSError:
+        return False
+
+
+def start_agent(container, agent_binary):
+    """Spawn the host agent detached (setsid), recording its pid."""
+    d = agent_dir(container)
+    sock = agent_socket(container)
+    pidfile = agent_pidfile(container)
+    log = audit_log(container)
+    from cauldron import flexmounts
+
+    manifest = flexmounts.manifest_path(container)
+    if sock.is_socket():
+        sock.unlink()
+    proc = subprocess.Popen(
+        [
+            str(agent_binary),
+            "-socket",
+            str(sock),
+            "-manifest",
+            str(manifest),
+            "-audit",
+            str(log),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    pidfile.write_text(str(proc.pid))
+    os.chmod(d, 0o700)
+    return proc
+
+
+def stop_agent(container):
+    """Terminate the agent if a pidfile records one; clean stale socket."""
+    pidfile = agent_pidfile(container)
+    sock = agent_socket(container)
+    if pidfile.is_file():
+        try:
+            pid = int(pidfile.read_text().strip())
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(20):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+        except (ValueError, ProcessLookupError, PermissionError):
+            pass
+        pidfile.unlink(missing_ok=True)
+    if sock.exists():
+        sock.unlink(missing_ok=True)
+
+
+def guest_socket(rt, container):
+    """Return the guest-side path of the agent socket for this backend."""
+    return GUEST_SOCKET_SMOLVM

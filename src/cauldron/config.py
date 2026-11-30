@@ -283,6 +283,11 @@ def load_config(project_dir=None, warn=None):
     ):
         raise ValueError("flex_mounts must be a boolean")
 
+    if "flex_transport" in global_container:
+        value = global_container["flex_transport"]
+        if value not in ("native", "fuse"):
+            raise ValueError("flex_transport must be 'native' or 'fuse'")
+
     if global_container:
         config["container"] = global_container
 
@@ -451,6 +456,11 @@ def container_podman_socket(config):
 def flex_mounts(config):
     """Return True if dynamic flex mounts are enabled for the container."""
     return bool(config.get("container", {}).get("flex_mounts", False))
+
+
+def flex_transport(config):
+    """Return the default flex-mount transport: "native" or "fuse"."""
+    return config.get("container", {}).get("flex_transport", "native")
 
 
 def container_scripts(config):

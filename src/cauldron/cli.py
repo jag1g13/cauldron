@@ -8,6 +8,7 @@ from cauldron import (
     backend,
     config,
     devcontainers,
+    flexbuild,
     flexmounts,
     podman_remote,
     project,
@@ -604,6 +605,9 @@ def stop(name):
     if not backend.active().stop_container(container):
         raise click.ClickException(f"Failed to stop container {container}.")
 
+    from cauldron import flexfuse
+
+    flexfuse.stop_agent(container)
     click.echo(f"Container {container} stopped.")
 
 
@@ -637,9 +641,17 @@ def rm(name, force):
 @cli.command()
 @click.argument("source")
 @click.option("--read-only", is_flag=True, help="Mount under the read-only flex root.")
+@click.option(
+    "--via",
+    type=click.Choice(["native", "fuse"]),
+    default=None,
+    help="Transport override (default: [container] flex_transport). "
+    "'fuse' routes the export through the host 9P agent and the in-target "
+    "FUSE mount; it is required for single-file sources.",
+)
 @click.option("--name", help="Container name (default: cauldron-<project-dir-name>).")
-def mount(source, read_only, name):
-    """Export a host directory into the project's flex mount roots.
+def mount(source, read_only, name, via):
+    """Export a host directory (or file, with --via fuse) into the flex roots.
 
     The directory appears at /home/cauldron/mounts/rw/<name> (or ro/ with
     --read-only) inside the target. With a running target the export is
@@ -654,10 +666,16 @@ def mount(source, read_only, name):
             "Flex mounts are not enabled; set [container] flex_mounts = true."
         )
     _flex_refuse_if_unsupported()
+    if via is None:
+        via = config.flex_transport(cfg)
 
     try:
-        entry, outcome = flexmounts.add_mount(container, source, read_only=read_only)
+        entry, outcome = flexmounts.add_mount(
+            container, source, read_only=read_only, via=via
+        )
     except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    except flexbuild.FlexBuildError as exc:
         raise click.ClickException(str(exc)) from exc
 
     target = flexmounts.entry_target(entry["name"], entry["read_only"])
@@ -723,12 +741,13 @@ def mounts(name):
         mode = "ro" if entry["read_only"] else "rw"
         status = "active" if entry["active"] else "inactive"
         reason = "" if entry["active"] else entry.get("reason", "")
+        via = "" if entry.get("via", "native") == "native" else f" [{entry['via']}]"
         click.echo(
             f"{entry['name']:<{name_width}}  "
             f"{mode:<2}  "
             f"{status:<8}  "
             f"{entry['source']:<{source_width}}  "
-            f"{reason}"
+            f"{reason}{via}"
         )
 
 
