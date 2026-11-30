@@ -213,6 +213,159 @@ def _merge_backend(global_backend, project_backend, warn):
     return merged
 
 
+NETWORK_MODES = ("steer", "enforce")
+NETWORK_RULE_KINDS = ("open", "readonly")
+NETWORK_KEYS = ("mode", "dns", "inject_env", "allowed")
+
+
+def _normalize_network_rule(item):
+    """Normalize an ``allowed`` entry into a ``(domain, kind)`` pair.
+
+    An entry is either a bare domain string (an ``open`` rule) or a
+    single-key table mapping the domain to its kind. Domains match exactly
+    unless they begin with ``.`` (domain and subdomains); ``*`` globs are
+    rejected.
+    """
+    if isinstance(item, str):
+        domain, kind = item, "open"
+    elif isinstance(item, dict):
+        if len(item) != 1:
+            raise ValueError(f"Network rule must map one domain to one kind: {item!r}")
+        domain, kind = next(iter(item.items()))
+        # TOML bare dotted keys (``{ docs.example.ac.uk = "readonly" }``)
+        # parse to nested single-key tables; flatten them back into one domain.
+        while isinstance(kind, dict):
+            if len(kind) != 1:
+                raise ValueError(
+                    f"Network rule must map one domain to one kind: {item!r}"
+                )
+            sub_domain, kind = next(iter(kind.items()))
+            domain = f"{domain}.{sub_domain}"
+    else:
+        raise ValueError(
+            f"Network rule must be a string or single-key table, "
+            f"got {type(item).__name__}: {item!r}"
+        )
+    if not isinstance(domain, str) or not isinstance(kind, str):
+        raise ValueError(f"Network rule domain and kind must be strings: {item!r}")
+    if kind not in NETWORK_RULE_KINDS:
+        raise ValueError(
+            f"Invalid network rule kind {kind!r} for domain {domain!r} "
+            f"(expected one of: {', '.join(NETWORK_RULE_KINDS)})"
+        )
+    if "*" in domain:
+        raise ValueError(
+            f"Network rule domain may not use '*' globs: {domain!r} "
+            "(use a leading dot to cover subdomains)"
+        )
+    if not domain.strip("."):
+        raise ValueError(f"Network rule domain is empty: {item!r}")
+    return domain.lower(), kind
+
+
+def _merge_network(global_network, project_network, warn):
+    """Merge ``[network]`` tables; scalars by key, ``allowed`` by domain.
+
+    Scalar keys merge key-by-key with the project winning. ``allowed`` rules
+    are merged by domain, a project rule overriding a global rule for the
+    same domain with a warning (the ``known_hosts`` pattern).
+    """
+    merged = {key: value for key, value in global_network.items() if key != "allowed"}
+    for key, value in project_network.items():
+        if key != "allowed":
+            merged[key] = value
+
+    seen = {}
+
+    def _add(source_name, item):
+        domain, kind = _normalize_network_rule(item)
+        if domain in seen:
+            previous_source, _ = seen[domain]
+            if previous_source == "global" and source_name == "project":
+                warn(
+                    f"Project network rule overrides global rule for domain {domain!r}"
+                )
+            elif previous_source == source_name:
+                warn(f"Duplicate {source_name} network rule for domain {domain!r}")
+            else:
+                warn(f"Network rule for domain {domain!r} is defined more than once")
+        seen[domain] = (source_name, kind)
+
+    for item in global_network.get("allowed", []):
+        _add("global", item)
+    for item in project_network.get("allowed", []):
+        _add("project", item)
+
+    if "allowed" in global_network or "allowed" in project_network:
+        merged["allowed"] = [
+            domain if kind == "open" else {domain: kind}
+            for domain, (_, kind) in seen.items()
+        ]
+    return merged
+
+
+def _validate_dns_servers(servers):
+    """Validate ``dns`` entries are address-shaped strings."""
+    import ipaddress
+
+    if not isinstance(servers, list):
+        raise ValueError("[network] dns must be a list of addresses")
+    for server in servers:
+        if not isinstance(server, str):
+            raise ValueError(f"[network] dns entry must be a string: {server!r}")
+        try:
+            ipaddress.ip_address(server)
+        except ValueError as exc:
+            raise ValueError(
+                f"[network] dns entry is not an address: {server!r}"
+            ) from exc
+    return list(servers)
+
+
+def _validate_network(network, warn):
+    """Validate the merged ``[network]`` table, raising on bad values."""
+    for key in network:
+        if key not in NETWORK_KEYS:
+            warn(f"Unknown [network] key {key!r} ignored")
+    mode = network.get("mode", "steer")
+    if mode not in NETWORK_MODES:
+        raise ValueError(f"[network] mode must be one of {NETWORK_MODES}, got {mode!r}")
+    inject_env = network.get("inject_env", True)
+    if not isinstance(inject_env, bool):
+        raise ValueError("[network] inject_env must be a boolean")
+    if "dns" in network:
+        _validate_dns_servers(network["dns"])
+    allowed = network.get("allowed", [])
+    if not isinstance(allowed, list):
+        raise ValueError("[network] allowed must be a list of rules")
+    for item in allowed:
+        _normalize_network_rule(item)
+
+
+def network_policy(config):
+    """Return the normalized egress policy, or None when no policy is set.
+
+    An absent or empty ``[network]`` table means no policy (today's
+    unrestricted behaviour). The normalized policy is a dict with ``mode``
+    (``steer``/``enforce``), ``dns`` (upstream resolver addresses; empty means
+    use the host's), ``inject_env`` (bool), and ``allowed`` (a dict mapping
+    lowercased domains to ``open``/``readonly``).
+    """
+    network = config.get("network")
+    if not isinstance(network, dict) or not network:
+        return None
+    allowed = {}
+    for item in network.get("allowed", []):
+        domain, kind = _normalize_network_rule(item)
+        allowed[domain] = kind
+    return {
+        "mode": network.get("mode", "steer"),
+        "dns": list(network.get("dns", [])),
+        "inject_env": bool(network.get("inject_env", True)),
+        "allowed": allowed,
+    }
+
+
 def load_config(project_dir=None, warn=None):
     """Load merged global and project configuration.
 
@@ -285,6 +438,13 @@ def load_config(project_dir=None, warn=None):
     project_backend = project_config.get("backend", {})
     if global_backend or project_backend:
         config["backend"] = _merge_backend(global_backend, project_backend, warn)
+
+    global_network = config.get("network", {})
+    project_network = project_config.get("network", {})
+    if global_network or project_network:
+        merged_network = _merge_network(global_network, project_network, warn)
+        _validate_network(merged_network, warn)
+        config["network"] = merged_network
 
     return config
 

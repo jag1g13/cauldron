@@ -715,3 +715,197 @@ def test_load_config_warns_on_backend_type_override(tmp_path, monkeypatch):
     warnings = []
     config.load_config(project_dir, warn=warnings.append)
     assert any("backend type" in w and "overrides global" in w for w in warnings)
+
+
+def _write_network_configs(tmp_path, monkeypatch, global_text, project_text):
+    global_file = tmp_path / "home" / "cauldron.toml"
+    global_file.parent.mkdir(parents=True, exist_ok=True)
+    global_file.write_text(global_text)
+    project_dir = tmp_path / "project"
+    project_dir.mkdir(exist_ok=True)
+    (project_dir / "cauldron.toml").write_text(project_text)
+    monkeypatch.setattr(config, "CONFIG_GLOBAL_PATH", global_file)
+    monkeypatch.setattr(config, "CONFIG_PROJECT_PATH", "cauldron.toml")
+    return project_dir
+
+
+def test_network_absent_means_no_policy(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(tmp_path, monkeypatch, "", '[env]\nX = "1"\n')
+    loaded = config.load_config(project_dir)
+    assert config.network_policy(loaded) is None
+
+
+def test_network_empty_table_means_no_policy(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(tmp_path, monkeypatch, "", "[network]\n")
+    loaded = config.load_config(project_dir)
+    assert config.network_policy(loaded) is None
+
+
+def test_network_policy_defaults_and_rules(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(
+        tmp_path,
+        monkeypatch,
+        "",
+        """
+[network]
+allowed = [
+  "registry.npmjs.org",
+  { pypi.org = "open" },
+  { docs.example.ac.uk = "readonly" },
+  { ".gitlab.kcl.ac.uk" = "readonly" },
+]
+""",
+    )
+    policy = config.network_policy(config.load_config(project_dir))
+    assert policy["mode"] == "steer"
+    assert policy["inject_env"] is True
+    assert policy["dns"] == []
+    assert policy["allowed"] == {
+        "registry.npmjs.org": "open",
+        "pypi.org": "open",
+        "docs.example.ac.uk": "readonly",
+        ".gitlab.kcl.ac.uk": "readonly",
+    }
+
+
+def test_network_scalars_project_overrides_global(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(
+        tmp_path,
+        monkeypatch,
+        """
+[network]
+mode = "steer"
+inject_env = false
+dns = ["9.9.9.9"]
+""",
+        """
+[network]
+mode = "enforce"
+""",
+    )
+    policy = config.network_policy(config.load_config(project_dir))
+    assert policy["mode"] == "enforce"
+    assert policy["inject_env"] is False
+    assert policy["dns"] == ["9.9.9.9"]
+
+
+def test_network_allowed_merges_by_domain(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(
+        tmp_path,
+        monkeypatch,
+        """
+[network]
+allowed = ["a.example", { b.example = "readonly" }]
+""",
+        """
+[network]
+allowed = [{ b.example = "open" }, "c.example"]
+""",
+    )
+    warns = []
+    loaded = config.load_config(project_dir, warn=warns.append)
+    policy = config.network_policy(loaded)
+    assert policy["allowed"] == {
+        "a.example": "open",
+        "b.example": "open",
+        "c.example": "open",
+    }
+    assert any("overrides global" in w and "b.example" in w for w in warns)
+
+
+def test_network_duplicate_global_rule_warns(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(
+        tmp_path,
+        monkeypatch,
+        """
+[network]
+allowed = ["a.example", "a.example"]
+""",
+        "",
+    )
+    warns = []
+    config.load_config(project_dir, warn=warns.append)
+    assert any("Duplicate global network rule" in w for w in warns)
+
+
+def test_network_invalid_kind_names_entry(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(
+        tmp_path,
+        monkeypatch,
+        "",
+        """
+[network]
+allowed = [ { a.example = "maybe" } ]
+""",
+    )
+    with pytest.raises(ValueError, match="maybe"):
+        config.load_config(project_dir)
+
+
+def test_network_multi_key_rule_rejected(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(
+        tmp_path,
+        monkeypatch,
+        "",
+        """
+[network]
+allowed = [ { a.example = "open", b.example = "open" } ]
+""",
+    )
+    with pytest.raises(ValueError, match="one domain"):
+        config.load_config(project_dir)
+
+
+def test_network_glob_rejected(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(
+        tmp_path,
+        monkeypatch,
+        "",
+        """
+[network]
+allowed = [ "*.example" ]
+""",
+    )
+    with pytest.raises(ValueError, match="glob"):
+        config.load_config(project_dir)
+
+
+def test_network_bad_mode_rejected(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(
+        tmp_path, monkeypatch, "", '[network]\nmode = "block"\n'
+    )
+    with pytest.raises(ValueError, match="mode"):
+        config.load_config(project_dir)
+
+
+def test_network_inject_env_must_be_bool(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(
+        tmp_path, monkeypatch, "", '[network]\ninject_env = "yes"\n'
+    )
+    with pytest.raises(ValueError, match="inject_env"):
+        config.load_config(project_dir)
+
+
+def test_network_dns_must_be_addresses(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(
+        tmp_path, monkeypatch, "", '[network]\ndns = ["not-an-address"]\n'
+    )
+    with pytest.raises(ValueError, match="not-an-address"):
+        config.load_config(project_dir)
+
+
+def test_network_dns_accepts_v6(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(
+        tmp_path, monkeypatch, "", '[network]\ndns = ["2001:db8::1", "1.1.1.1"]\n'
+    )
+    policy = config.network_policy(config.load_config(project_dir))
+    assert policy["dns"] == ["2001:db8::1", "1.1.1.1"]
+
+
+def test_network_unknown_key_warns(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(
+        tmp_path, monkeypatch, "", "[network]\nproxyport = 3129\n"
+    )
+    warns = []
+    config.load_config(project_dir, warn=warns.append)
+    assert any("Unknown [network] key" in w for w in warns)
