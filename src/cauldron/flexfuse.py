@@ -90,6 +90,25 @@ def _hook(rt, name, container, *args):
     return hook(container, *args)
 
 
+def _await_mount(rt, container, entry, timeout=5.0):
+    """Wait (bounded) for the in-guest FUSE mount to become visible.
+
+    The client is started detached (``setsid``), so the guest ``/proc/mounts``
+    entry can lag the spawn by a moment on slower targets (notably smolvm's
+    ``machine exec``). Polling keeps ``mount_add``/``reapply`` from reporting
+    APPLIED while the export is not yet readable; best-effort on timeout.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if _hook(rt, "flex_fuse_mount_active", container, entry):
+                return True
+        except Exception:
+            pass
+        time.sleep(0.1)
+    return False
+
+
 def mount_add(container, entry, target):
     """Register a fuse export; returns APPLIED or DEFERRED."""
     from cauldron import flexmounts
@@ -99,6 +118,7 @@ def mount_add(container, entry, target):
         return flexmounts.DEFERRED
     ensure_ready(container)
     _hook(rt, "flex_fuse_entry_added", container, entry)
+    _await_mount(rt, container, entry)
     return flexmounts.APPLIED
 
 
@@ -119,6 +139,7 @@ def reapply(container, entries, warn):
         ensure_ready(container)
         for entry in entries:
             _hook(rt, "flex_fuse_entry_added", container, entry)
+            _await_mount(rt, container, entry)
     except Exception as exc:
         warn(f"Fuse flex mount re-apply failed: {exc}")
 
