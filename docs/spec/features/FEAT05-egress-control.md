@@ -2,9 +2,34 @@
 
 ## Status
 
-Specification proposed. Implementation not started. Gated on spikes S1–S4
-(see [Spikes](#spikes)); the smolvm backend is the primary enforcement
-target, with the Podman backend's steer mode landing alongside it.
+Implemented (phase A + phase B). The `[network]` table, control plane
+(render/reconcile/state/CA), gateway (Squid filtering + fake-IP dnsmasq +
+`ssl_bump` interception for `readonly`), target injection, both steer modes,
+both enforce transports, the `cauldron egress` command group, and logging are
+in the tree with unit and live integration coverage. Spikes S1–S4 landed as
+recorded under `spike/egress-control/` and shaped the design:
+
+- **S1** — Podman enforce uses an `--internal` shared network with a dual-homed
+  gateway (outbound network listed first). Because a *nested* runtime's
+  interception can complete raw-IP connections the internal network cannot
+  block, `up` runs a live leak probe and refuses `enforce` with the steer
+  fallback named when it leaks. Egress networks are created `--disable-dns` so
+  the injected `--dns <gateway>` wins over netavark's Aardvark.
+- **S2** — smolvm steer needs `--net-backend virtio-net`; the guest dials host
+  loopback listeners at `100.96.0.1:<port>` (same port), so the proxy is
+  published on `127.0.0.1` at a per-project port. Guest DNS is left to
+  smolvm's own resolver (no injection); the fake-IP resolver is Podman-only.
+- **S3** — smolvm enforce uses the native `--allow-host-pattern` allowlist
+  (leading-dot entries expand to apex + `*.apex`), which is enforced outside
+  the guest; the gateway hop is unreachable under it, so there is no proxy
+  injection in this mode and `readonly` degrades to `open` (`status` says so).
+- **S4** — `squid-openssl` 6.13 does `ssl_bump` with a locally generated
+  CA (`cert=`/`key=` on the bump port); the `sslcrtd` file-certgen store is
+  re-initialized on each start; the CA key never leaves the host.
+
+See [Testing requirements](#testing-requirements) for the coverage that
+backed this; `docs/spec/cli.md` and `docs/spec/config.md` describe the shipped
+CLI and `[network]` table.
 
 ## Summary
 
