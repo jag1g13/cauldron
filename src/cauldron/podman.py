@@ -561,6 +561,21 @@ def network_exists(network):
     return _run(["network", "exists", network]).returncode == 0
 
 
+def purge_tree(path):
+    """Remove a directory tree that container processes may have owned.
+
+    Gateway logs are written by the container's ``proxy`` user, which maps to
+    a subuid the host user cannot unlink; ``podman unshare`` maps the
+    namespace so the removal succeeds. Falls back to a plain removal.
+    """
+    if _run(["unshare", "rm", "-rf", str(path)]).returncode == 0:
+        return True
+    import shutil
+
+    shutil.rmtree(path, ignore_errors=True)
+    return not pathlib.Path(path).exists()
+
+
 def network_create(network, internal=False, subnet=None, gateway=None, ip_range=None):
     """Create a Podman network for egress control.
 
@@ -622,10 +637,11 @@ def probe_egress(network, image, url):
 
     The throwaway container dials a literal address so the probe does not
     depend on DNS; a failing curl means no raw egress, which is the outcome
-    enforce mode needs.
+    enforce mode needs. The gateway image's entrypoint is the Squid start
+    script, so the probe overrides it to run curl itself.
     """
-    args = ["run", "--rm", "--network", network, image, "curl", "-sS"]
-    args.extend(["--connect-timeout", str(EGRESS_PROBE_TIMEOUT)])
+    args = ["run", "--rm", "--network", network, "--entrypoint", "curl", image]
+    args.extend(["-sS", "--connect-timeout", str(EGRESS_PROBE_TIMEOUT)])
     args.extend(["--max-time", str(EGRESS_PROBE_TIMEOUT + 5), url])
     return _run(args, quiet=True).returncode == 0
 

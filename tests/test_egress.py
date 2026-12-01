@@ -5,6 +5,7 @@ egress issues without touching a live service; pure renderers and the
 policy/plumbing logic are tested directly.
 """
 
+import shutil
 import subprocess
 
 import pytest
@@ -29,6 +30,11 @@ class StubPodman:
 
     def image_exists(self, image):
         return self.image_present
+
+    def purge_tree(self, path):
+        self._note("purge_tree", path=str(path))
+        shutil.rmtree(path, ignore_errors=True)
+        return True
 
     def build_image(self, tag, dockerfile, context, build_network=None):
         self._note("build_image", tag=tag, build_network=build_network)
@@ -317,7 +323,7 @@ class TestReconcile:
         )
         assert changed["changed"] is True
 
-    def test_image_build_retry_with_host_network(
+    def test_image_build_prefers_host_network(
         self, tmp_path, state_dir, no_ca, monkeypatch
     ):
         attempts = []
@@ -328,13 +334,13 @@ class TestReconcile:
 
             def build_image(self, tag, dockerfile, context, build_network=None):
                 attempts.append(build_network)
-                rc = 0 if build_network == "host" else 1
+                rc = 0 if build_network is None else 1
                 return subprocess.CompletedProcess([], rc, "", "boom" if rc else "")
 
         monkeypatch.setattr(egress, "podman", BuildRetry())
         base = project_dir(tmp_path)
         egress.reconcile(base, make_policy(), "podman")
-        assert attempts == [None, "host"]
+        assert attempts == ["host", None]
 
 
 class TestGatewayLifecycle:
@@ -344,7 +350,7 @@ class TestGatewayLifecycle:
         egress.start_gateway(spec)
 
         create = stub_podman.last("network_create")
-        assert create["internal"] is False
+        assert create["internal"] is True
         assert create["subnet"].startswith("10.89.")
 
         run = stub_podman.last("run_gateway")

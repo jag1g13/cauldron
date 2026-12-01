@@ -13,7 +13,6 @@ import ipaddress
 import json
 import os
 import pathlib
-import shutil
 import subprocess
 import warnings
 
@@ -161,23 +160,31 @@ RUN apt-get update && apt-get install -y --no-install-recommends \\
         squid-openssl openssl dnsmasq curl \\
     && rm -rf /var/lib/apt/lists/*
 COPY start.sh /usr/local/bin/start.sh
+RUN chmod +x /usr/local/bin/start.sh
 ENTRYPOINT ["/usr/local/bin/start.sh"]
 """
 
 GATEWAY_START_SH = """#!/bin/sh
+umask 022
 rm -f /tmp/squid.pid /run/squid.pid
 find /var/spool/squid \\( -name cycle -o -name 'squid-cache*.shm' -o -name lock \\) \\
     -delete 2>/dev/null
 mkdir -p /var/spool/squid /var/spool/squid_ssba /var/log/squid
-chown -R proxy:proxy /var/spool/squid /var/spool/squid_ssba
+chown -R proxy:proxy /var/spool/squid /var/spool/squid_ssba /var/log/squid
 if grep -q '^sslcrtd_program ' /etc/squid/squid.conf; then
-    store=$(sed -n 's/^sslcrtd_program .* -s \\([^ ]*\\) .*/\\1/p' /etc/squid/squid.conf)
+    line=$(sed -n 's/^sslcrtd_program //p' /etc/squid/squid.conf)
+    prog=${line%% *}
+    args=${line#* }
+    store=$(echo "$args" | sed -n 's/.* -s \\([^ ]*\\).*/\\1/p')
     rm -rf "$store"
+    "$prog" -c $args || exit 1
+    chown -R proxy:proxy "$store"
 fi
-squid -z -f /etc/squid/squid.conf >/dev/null 2>&1 || exit 1
 rm -f /tmp/squid.pid /run/squid.pid
+touch /var/log/squid/access.log
+chmod 666 /var/log/squid/access.log
 dnsmasq --conf-file=/etc/dnsmasq.conf
-exec squid -N -f /etc/squid/squid.conf
+exec squid -N -f /etc/squid/squid.conf 2>/var/log/squid/stderr.log
 """
 
 
@@ -200,12 +207,15 @@ def ensure_gateway_image():
     context.mkdir(parents=True, exist_ok=True)
     dockerfile = context / "Dockerfile"
     dockerfile.write_text(GATEWAY_DOCKERFILE)
-    (context / "start.sh").write_text(GATEWAY_START_SH)
-    result = podman.build_image(tag, dockerfile, context)
+    start_sh = context / "start.sh"
+    start_sh.write_text(GATEWAY_START_SH)
+    start_sh.chmod(0o755)
+    result = podman.build_image(tag, dockerfile, context, build_network="host")
     if result.returncode != 0:
-        # Degraded builders (nested container networking) may only reach the
-        # network with the host network; retry once before failing.
-        result = podman.build_image(tag, dockerfile, context, build_network="host")
+        # Degraded or locked-down builders may refuse the host network; the
+        # default builder network is the fallback. Builds are out of policy
+        # scope either way (the gateway image is Cauldron's own recipe).
+        result = podman.build_image(tag, dockerfile, context)
     if result.returncode != 0:
         raise RuntimeError(f"gateway image build failed:\n{result.stderr}")
     return tag
@@ -320,6 +330,10 @@ def render_squid_conf(policy, upstream, interception, header="", footer=""):
         "dns_nameservers " + " ".join(upstream),
         "cache_mem 32 MB",
         "logformat readabletime %tl %6tr %>a %Ss/%03>Hs %<st %rm %ru %[un %Sh/%<a %mt",
+        # The file is pre-created by the start script as the container root
+        # (the host user under rootless Podman) with mode 0666, so Squid's
+        # daemon writer appends to a host-owned, host-readable file instead of
+        # creating a proxy-owned 0640 one the host cannot read.
         "access_log daemon:/var/log/squid/access.log readabletime",
         "pid_filename /tmp/squid.pid",
         "coredump_dir /var/spool/squid",
@@ -443,12 +457,19 @@ def reconcile(project_dir, policy, backend_type, warn=None):
 
 
 def ensure_network(spec):
-    """Create the private egress network when absent."""
+    """Create the private egress network when absent.
+
+    The network is always internal: the gateway is dual-homed and reaches
+    upstreams through its own default network, and steer-mode targets keep
+    their own default-network attachment for outbound. Attaching members to
+    a shared non-internal bridge only asks netavark for NAT/state that no
+    Cauldron container uses (and which some nested runtimes handle badly).
+    """
     if podman.network_exists(spec["network"]):
         return
     result = podman.network_create(
         spec["network"],
-        internal=spec["policy"]["mode"] == "enforce",
+        internal=True,
         subnet=spec["subnet"]["subnet"],
         gateway=spec["subnet"]["gateway_ip"],
         ip_range=spec["subnet"]["ip_range"],
@@ -513,7 +534,7 @@ def _remove_gateway(container, network, logs_dir=None):
     if podman.network_exists(network):
         podman.network_remove(network)
     if logs_dir:
-        shutil.rmtree(logs_dir, ignore_errors=True)
+        podman.purge_tree(logs_dir)
 
 
 def remove_gateway(spec, purge_logs=False):
