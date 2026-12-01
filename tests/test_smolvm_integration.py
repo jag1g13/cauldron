@@ -83,7 +83,7 @@ def machine_name():
     """A unique machine name, force-removed afterwards even on failure."""
     name = f"cauldron-slow-{uuid.uuid4().hex[:8]}"
     yield name
-    smolvm.remove_container(name)
+    smolvm.remove_container(name, force=True)
 
 
 def _owner_ids(path):
@@ -117,7 +117,8 @@ def test_machine_roundtrip(project_image, machine_name, tmp_path):
     assert smolvm.container_running(machine_name) is False
     assert smolvm.start_container(machine_name).returncode == 0
     assert smolvm.container_running(machine_name) is True
-    assert smolvm.remove_container(machine_name) is True
+    # removing a running machine needs force (shared Podman contract)
+    assert smolvm.remove_container(machine_name, force=True) is True
     assert smolvm.container_exists(machine_name) is False
 
 
