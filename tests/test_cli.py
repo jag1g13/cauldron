@@ -1663,7 +1663,10 @@ def test_up_podman_reapplies_pre_start(
     monkeypatch.setattr(
         flexmounts,
         "reapply",
-        lambda *a, **k: (order.append("reapply"), real_reapply(*a, **k))[1],
+        lambda *a, **k: (
+            order.append("reapply:" + str(k.get("phase"))),
+            real_reapply(*a, **k),
+        )[1],
     )
     real_run = podman_module.run_container
 
@@ -1675,7 +1678,10 @@ def test_up_podman_reapplies_pre_start(
 
     result = invoke(["up"])
     assert result.exit_code == 0, result.output
-    assert order == ["reapply", "run"]
+    # Native binds are re-applied pre-start (before the container exists);
+    # the fuse reapply is always dispatched post-start (a no-op here since the
+    # only recorded entry is a native bind), so a restart re-establishes it.
+    assert order == ["reapply:pre-start", "run", "reapply:post-start"]
     binds = [c for c in fake_mount.calls() if c[:2] == ["mount", "--bind"]]
     assert binds and binds[0][2].endswith("/data")
 
@@ -1695,7 +1701,10 @@ def test_up_smolvm_reapplies_post_start(fake_smolvm, flex_home, tmp_path, monkey
     monkeypatch.setattr(
         flexmounts,
         "reapply",
-        lambda *a, **k: (order.append("reapply"), real_reapply(*a, **k))[1],
+        lambda *a, **k: (
+            order.append("reapply:" + str(k.get("phase"))),
+            real_reapply(*a, **k),
+        )[1],
     )
 
     def record_run(*args, **kwargs):
@@ -1706,7 +1715,9 @@ def test_up_smolvm_reapplies_post_start(fake_smolvm, flex_home, tmp_path, monkey
 
     result = invoke(["up"])
     assert result.exit_code == 0, result.output
-    assert order == ["run", "reapply"]
+    # smolvm advertises post-start, so native (and fuse) reapply happen once,
+    # after the machine has run.
+    assert order == ["run", "reapply:post-start"]
     adds = [
         c
         for c in fake_smolvm.calls()

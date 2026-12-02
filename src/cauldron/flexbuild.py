@@ -13,6 +13,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import tempfile
 
 GO_MIN_VERSION = (1, 22)
 
@@ -21,14 +22,37 @@ class FlexBuildError(Exception):
     """A vendored flex component could not be built."""
 
 
-def tools_dir():
-    """Return the vendored tools/flex directory, or None if not present.
+def _is_component_root(root):
+    """True if ``root`` holds both the agent and client Go components."""
+    return root is not None and (root / "agent").is_dir() and (root / "client").is_dir()
 
-    The directory ships with the source tree; an installed package built
-    without data files will not have it.
+
+def tools_dir():
+    """Return the vendored flex source directory, or None if not present.
+
+    Resolved through several locations so the fuse transport works from a
+    source checkout as well as an installed package (a checkout-relative
+    ``parents[2]`` lookup alone breaks wheel installs):
+
+    1. ``$CAULDRON_FLEX_SRC`` — an explicit override (packagers, vendored
+       installs);
+    2. the package-relative ``cauldron/_vendor/flex`` — where a wheel bundles
+       the sources as package resources;
+    3. the source checkout's ``tools/flex``.
+
+    The first location containing both ``agent/`` and ``client/`` wins.
     """
-    root = pathlib.Path(__file__).resolve().parents[2] / "tools" / "flex"
-    return root if root.is_dir() else None
+    pkg = pathlib.Path(__file__).resolve().parent
+    candidates = []
+    override = os.environ.get("CAULDRON_FLEX_SRC")
+    if override:
+        candidates.append(pathlib.Path(override))
+    candidates.append(pkg / "_vendor" / "flex")
+    candidates.append(pkg.parents[1] / "tools" / "flex")
+    for root in candidates:
+        if _is_component_root(root):
+            return root
+    return None
 
 
 def cache_base():
@@ -95,8 +119,9 @@ def ensure_component(name):
     if tools is None:
         raise FlexBuildError(
             "Vendored flex components (tools/flex) are not available in this "
-            "installation; the fuse transport requires a source checkout or a "
-            "wheel that bundles them."
+            "installation; the fuse transport requires a source checkout, a "
+            "wheel that bundles them under cauldron/_vendor/flex, or the "
+            "CAULDRON_FLEX_SRC environment variable pointing at the sources."
         )
     component = tools / name
     out_name = "flexagent" if name == "agent" else "9pfuse"
@@ -114,21 +139,26 @@ def ensure_component(name):
             "Go and retry."
         )
 
-    tmp = final.parent.with_name(final.parent.name + ".tmp")
-    if tmp.exists():
-        shutil.rmtree(tmp)
-    tmp.mkdir(parents=True)
-    proc = _run([go, "build", "-o", str(tmp / out_name), "."], component)
-    if proc.returncode != 0:
-        shutil.rmtree(tmp, ignore_errors=True)
-        raise FlexBuildError(
-            f"Building {name} from {component} failed:\n{proc.stderr.strip()}"
-        )
-    final.parent.mkdir(parents=True, exist_ok=True)
-    if final.exists():
-        final.unlink()
-    os.replace(tmp / out_name, final)
-    shutil.rmtree(tmp, ignore_errors=True)
+    # Build into a process-private temp dir under the cache root (same
+    # filesystem as the target, so publish is an atomic rename) and publish
+    # with os.replace. Each build gets its own temp dir, so two concurrent
+    # first-use builds never share or clobber each other's output, and the
+    # cached binary is swapped atomically without a pre-unlink window. The
+    # final directory is created only after a successful build, so a failed
+    # build leaves the cache empty.
+    cache = cache_base()
+    cache.mkdir(parents=True, exist_ok=True)
+    tmpdir = pathlib.Path(tempfile.mkdtemp(prefix=f"{name}.", dir=str(cache)))
+    try:
+        proc = _run([go, "build", "-o", str(tmpdir / out_name), "."], component)
+        if proc.returncode != 0:
+            raise FlexBuildError(
+                f"Building {name} from {component} failed:\n{proc.stderr.strip()}"
+            )
+        final.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(tmpdir / out_name, final)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
     return final
 
 

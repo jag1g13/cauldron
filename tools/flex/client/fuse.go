@@ -7,7 +7,6 @@ import (
 	"log"
 	"reflect"
 	"syscall"
-	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
@@ -22,12 +21,32 @@ type NinePFS struct {
 
 var _ fs.InodeEmbedder = (*NinePFS)(nil)
 
-// NinePNode represents a file or directory node
+// NinePNode represents a file or directory node. Its host path is derived
+// from the go-fuse inode ancestry on demand (via absPath) rather than cached,
+// so a rename that go-fuse applies to its inode tree afterwards cannot leave
+// this node (or its descendants) pointing at the old location.
 type NinePNode struct {
 	fs.Inode
 	client *P9Client
-	path   string
-	fid    uint32 // File handle for open files
+}
+
+// absPath returns the node's current path in the exported tree by walking the
+// go-fuse inode ancestry, e.g. "/", "/a", "/a/b".
+func (n *NinePNode) absPath() string {
+	p := n.Inode.Path(n.Inode.Root())
+	if p == "" {
+		return "/"
+	}
+	return "/" + p
+}
+
+// childPath joins a child name onto this node's current path.
+func (n *NinePNode) childPath(name string) string {
+	base := n.absPath()
+	if base == "/" {
+		return "/" + name
+	}
+	return base + "/" + name
 }
 
 var _ fs.NodeOpener = (*NinePNode)(nil)
@@ -50,10 +69,7 @@ func (n *NinePNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut)
 	span := StartSpan("fuse.Lookup")
 	defer span.End()
 
-	childPath := n.path + "/" + name
-	if n.path == "/" {
-		childPath = "/" + name
-	}
+	childPath := n.childPath(name)
 
 	log.Printf("Lookup: looking up %s", childPath)
 
@@ -66,10 +82,9 @@ func (n *NinePNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut)
 
 	log.Printf("Lookup SUCCESS for %s", childPath)
 
-	// Create child node
+	// Create child node (its path is derived from the inode tree)
 	child := &NinePNode{
 		client: n.client,
-		path:   childPath,
 	}
 
 	// Fill entry attributes
@@ -88,9 +103,10 @@ func (n *NinePNode) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.Attr
 	span := StartSpan("fuse.Getattr")
 	defer span.End()
 
-	_, attr, err := n.client.GetAttr(n.path)
+	path := n.absPath()
+	_, attr, err := n.client.GetAttr(path)
 	if err != nil {
-		log.Printf("Getattr failed for %s: %v", n.path, err)
+		log.Printf("Getattr failed for %s: %v", path, err)
 		return p9errno(err, syscall.EIO)
 	}
 
@@ -100,24 +116,25 @@ func (n *NinePNode) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.Attr
 
 // Open opens a file
 func (n *NinePNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	path := n.absPath()
 	// Invalidate cache if opening for write (file may be modified)
 	if flags&(syscall.O_WRONLY|syscall.O_RDWR|syscall.O_TRUNC|syscall.O_APPEND) != 0 {
-		n.client.attrCache.Invalidate(n.path)
+		n.client.attrCache.Invalidate(path)
 	}
 
 	// Convert flags to p9 OpenFlags
 	p9Flags := flagsToP9(flags)
 
-	fid, _, err := n.client.Open(n.path, p9Flags)
+	fid, _, err := n.client.Open(path, p9Flags)
 	if err != nil {
-		log.Printf("Open failed for %s: %v", n.path, err)
+		log.Printf("Open failed for %s: %v", path, err)
 		return nil, 0, p9errno(err, syscall.EIO)
 	}
 
 	// Create file handle
 	fh := &NinePFileHandle{
 		client: n.client,
-		path:   n.path,
+		path:   path,
 		fid:    fid,
 	}
 
@@ -132,9 +149,10 @@ func (n *NinePNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint
 
 // Readlink reads the target of a symbolic link
 func (n *NinePNode) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
-	target, err := n.client.Readlink(n.path)
+	path := n.absPath()
+	target, err := n.client.Readlink(path)
 	if err != nil {
-		log.Printf("Readlink failed for %s: %v", n.path, err)
+		log.Printf("Readlink failed for %s: %v", path, err)
 		return nil, p9errno(err, syscall.EIO)
 	}
 	return []byte(target), 0
@@ -142,13 +160,10 @@ func (n *NinePNode) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 
 // Create creates a new file
 func (n *NinePNode) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
-	childPath := n.path + "/" + name
-	if n.path == "/" {
-		childPath = "/" + name
-	}
+	childPath := n.childPath(name)
 
 	// Invalidate parent dir cache (new entry added)
-	n.client.attrCache.Invalidate(n.path)
+	n.client.attrCache.Invalidate(n.absPath())
 
 	// Create the file via 9p
 	fid, _, err := n.client.Create(childPath, p9.FileMode(mode), flags)
@@ -160,7 +175,6 @@ func (n *NinePNode) Create(ctx context.Context, name string, flags uint32, mode 
 	// Create child node
 	child := &NinePNode{
 		client: n.client,
-		path:   childPath,
 	}
 
 	// Create file handle
@@ -185,10 +199,7 @@ func (n *NinePNode) Create(ctx context.Context, name string, flags uint32, mode 
 
 // Mkdir creates a new directory
 func (n *NinePNode) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	childPath := n.path + "/" + name
-	if n.path == "/" {
-		childPath = "/" + name
-	}
+	childPath := n.childPath(name)
 
 	// Create directory via 9p
 	_, err := n.client.Mkdir(childPath, p9.FileMode(mode|syscall.S_IFDIR))
@@ -200,7 +211,6 @@ func (n *NinePNode) Mkdir(ctx context.Context, name string, mode uint32, out *fu
 	// Create child node
 	child := &NinePNode{
 		client: n.client,
-		path:   childPath,
 	}
 
 	// Fill entry attributes
@@ -217,14 +227,11 @@ func (n *NinePNode) Mkdir(ctx context.Context, name string, mode uint32, out *fu
 
 // Unlink removes a file
 func (n *NinePNode) Unlink(ctx context.Context, name string) syscall.Errno {
-	childPath := n.path + "/" + name
-	if n.path == "/" {
-		childPath = "/" + name
-	}
+	childPath := n.childPath(name)
 
 	// Invalidate cache entries
 	n.client.attrCache.Invalidate(childPath)
-	n.client.attrCache.Invalidate(n.path)
+	n.client.attrCache.Invalidate(n.absPath())
 
 	if err := n.client.Unlink(childPath); err != nil {
 		log.Printf("Unlink failed for %s: %v", childPath, err)
@@ -236,16 +243,14 @@ func (n *NinePNode) Unlink(ctx context.Context, name string) syscall.Errno {
 
 // Rmdir removes a directory
 func (n *NinePNode) Rmdir(ctx context.Context, name string) syscall.Errno {
-	childPath := n.path + "/" + name
-	if n.path == "/" {
-		childPath = "/" + name
-	}
+	childPath := n.childPath(name)
 
 	// Invalidate cache entries
 	n.client.attrCache.Invalidate(childPath)
-	n.client.attrCache.Invalidate(n.path)
+	n.client.attrCache.Invalidate(n.absPath())
 
-	if err := n.client.Unlink(childPath); err != nil {
+	// Directories need AT_REMOVEDIR; Unlink (flags=0) fails with EISDIR.
+	if err := n.client.Rmdir(childPath); err != nil {
 		log.Printf("Rmdir failed for %s: %v", childPath, err)
 		return p9errno(err, syscall.EIO)
 	}
@@ -255,10 +260,16 @@ func (n *NinePNode) Rmdir(ctx context.Context, name string) syscall.Errno {
 
 // Rename renames/moves a file or directory
 func (n *NinePNode) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
-	oldPath := n.path + "/" + name
-	if n.path == "/" {
-		oldPath = "/" + name
+	// The agent's Renameat2 always uses flags=0; renameat2 flags such as
+	// RENAME_NOREPLACE/EXCHANGE would silently misbehave (e.g. EXCHANGE would
+	// overwrite the destination instead of swapping), so refuse them rather
+	// than return success and let go-fuse desync its inode cache.
+	if flags != 0 {
+		log.Printf("Rename: unsupported flags %#x", flags)
+		return syscall.EOPNOTSUPP
 	}
+
+	oldPath := n.childPath(name)
 
 	newParentNode, ok := newParent.(*NinePNode)
 	if !ok {
@@ -266,10 +277,7 @@ func (n *NinePNode) Rename(ctx context.Context, name string, newParent fs.InodeE
 		return syscall.EIO
 	}
 
-	newPath := newParentNode.path + "/" + newName
-	if newParentNode.path == "/" {
-		newPath = "/" + newName
-	}
+	newPath := newParentNode.childPath(newName)
 
 	log.Printf("Rename: %s -> %s", oldPath, newPath)
 
@@ -284,42 +292,72 @@ func (n *NinePNode) Rename(ctx context.Context, name string, newParent fs.InodeE
 
 // Setattr changes file attributes
 func (n *NinePNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
+	path := n.absPath()
+
 	// Invalidate cache - attributes are being modified
-	n.client.attrCache.Invalidate(n.path)
+	n.client.attrCache.Invalidate(path)
 
 	// Handle truncate
 	if in.Valid&fuse.FATTR_SIZE != 0 {
-		if err := n.client.Truncate(n.path, in.Size); err != nil {
-			log.Printf("Truncate failed for %s: %v", n.path, err)
+		if err := n.client.Truncate(path, in.Size); err != nil {
+			log.Printf("Truncate failed for %s: %v", path, err)
 			return p9errno(err, syscall.EIO)
 		}
 	}
 
 	// Handle chmod
 	if in.Valid&fuse.FATTR_MODE != 0 {
-		if err := n.client.Chmod(n.path, p9.FileMode(in.Mode)); err != nil {
-			log.Printf("Chmod failed for %s: %v", n.path, err)
+		if err := n.client.Chmod(path, p9.FileMode(in.Mode)); err != nil {
+			log.Printf("Chmod failed for %s: %v", path, err)
 			return p9errno(err, syscall.EIO)
 		}
 	}
 
-	// Handle chown (UID/GID)
+	// Handle chown (UID/GID). Only forward the fields the request actually
+	// sets; -1 means "leave unchanged" to the agent. Return the mapped error
+	// so a rejected chown (e.g. EROFS/EPERM on a read-only export) is not
+	// reported as success.
 	if (in.Valid&fuse.FATTR_UID != 0) || (in.Valid&fuse.FATTR_GID != 0) {
-		uid := int(in.Uid)
-		gid := int(in.Gid)
-		if err := n.client.Chown(n.path, uid, gid); err != nil {
-			log.Printf("Chown failed for %s: %v", n.path, err)
-			// Don't fail on chown errors - many filesystems ignore this
+		uid, gid := -1, -1
+		if in.Valid&fuse.FATTR_UID != 0 {
+			uid = int(in.Uid)
+		}
+		if in.Valid&fuse.FATTR_GID != 0 {
+			gid = int(in.Gid)
+		}
+		if err := n.client.Chown(path, uid, gid); err != nil {
+			log.Printf("Chown failed for %s: %v", path, err)
+			return p9errno(err, syscall.EIO)
 		}
 	}
 
-	// Handle utimens (modify/access times)
-	if (in.Valid&fuse.FATTR_MTIME != 0) || (in.Valid&fuse.FATTR_ATIME != 0) {
-		atime := time.Unix(int64(in.Atime), int64(in.Atimensec))
-		mtime := time.Unix(int64(in.Mtime), int64(in.Mtimensec))
-		if err := n.client.Utimens(n.path, atime, mtime); err != nil {
-			log.Printf("Utimens failed for %s: %v", n.path, err)
-			// Don't fail on utimens errors
+	// Handle utimens (modify/access times). Only touch the timestamps the
+	// request asks for, honouring the *_NOW variants, so e.g. touch -m does
+	// not clobber atime with an unspecified value.
+	if in.Valid&(fuse.FATTR_ATIME|fuse.FATTR_ATIME_NOW|fuse.FATTR_MTIME|fuse.FATTR_MTIME_NOW) != 0 {
+		var mask p9.SetAttrMask
+		var attr p9.SetAttr
+		if in.Valid&fuse.FATTR_ATIME_NOW != 0 {
+			mask.ATime = true
+		} else if in.Valid&fuse.FATTR_ATIME != 0 {
+			mask.ATime = true
+			mask.ATimeNotSystemTime = true
+			attr.ATimeSeconds = uint64(in.Atime)
+			attr.ATimeNanoSeconds = uint64(in.Atimensec)
+		}
+		if in.Valid&fuse.FATTR_MTIME_NOW != 0 {
+			mask.MTime = true
+		} else if in.Valid&fuse.FATTR_MTIME != 0 {
+			mask.MTime = true
+			mask.MTimeNotSystemTime = true
+			attr.MTimeSeconds = uint64(in.Mtime)
+			attr.MTimeNanoSeconds = uint64(in.Mtimensec)
+		}
+		if mask.ATime || mask.MTime {
+			if err := n.client.SetTimes(path, mask, attr); err != nil {
+				log.Printf("SetTimes failed for %s: %v", path, err)
+				return p9errno(err, syscall.EIO)
+			}
 		}
 	}
 
@@ -329,10 +367,7 @@ func (n *NinePNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAt
 
 // Symlink creates a symbolic link
 func (n *NinePNode) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	linkPath := n.path + "/" + name
-	if n.path == "/" {
-		linkPath = "/" + name
-	}
+	linkPath := n.childPath(name)
 
 	// Create symlink via 9p
 	_, err := n.client.Symlink(linkPath, target)
@@ -344,7 +379,6 @@ func (n *NinePNode) Symlink(ctx context.Context, target, name string, out *fuse.
 	// Create child node
 	child := &NinePNode{
 		client: n.client,
-		path:   linkPath,
 	}
 
 	// Fill entry attributes
@@ -366,26 +400,23 @@ func (n *NinePNode) Link(ctx context.Context, target fs.InodeEmbedder, name stri
 		return nil, syscall.EIO
 	}
 
-	linkPath := n.path + "/" + name
-	if n.path == "/" {
-		linkPath = "/" + name
-	}
+	linkPath := n.childPath(name)
+	targetPath := targetNode.absPath()
 
 	// Create hard link via 9p
-	_, err := n.client.Link(linkPath, targetNode.path)
+	_, err := n.client.Link(linkPath, targetPath)
 	if err != nil {
-		log.Printf("Link failed for %s -> %s: %v", linkPath, targetNode.path, err)
+		log.Printf("Link failed for %s -> %s: %v", linkPath, targetPath, err)
 		return nil, p9errno(err, syscall.EIO)
 	}
 
 	// Create child node (same inode as target)
 	child := &NinePNode{
 		client: n.client,
-		path:   linkPath,
 	}
 
 	// Get target attributes
-	_, attr, err := n.client.GetAttr(targetNode.path)
+	_, attr, err := n.client.GetAttr(targetPath)
 	if err != nil {
 		return nil, p9errno(err, syscall.EIO)
 	}
@@ -402,9 +433,10 @@ func (n *NinePNode) Link(ctx context.Context, target fs.InodeEmbedder, name stri
 // Statfs returns filesystem statistics
 func (n *NinePNode) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 	// Get filesystem stats via 9p
-	stats, err := n.client.Statfs(n.path)
+	path := n.absPath()
+	stats, err := n.client.Statfs(path)
 	if err != nil {
-		log.Printf("Statfs failed for %s: %v", n.path, err)
+		log.Printf("Statfs failed for %s: %v", path, err)
 		return p9errno(err, syscall.EIO)
 	}
 
@@ -425,9 +457,10 @@ func (n *NinePNode) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 	span := StartSpan("fuse.Readdir")
 	defer span.End()
 
-	entries, err := n.client.Readdir(n.path)
+	path := n.absPath()
+	entries, err := n.client.Readdir(path)
 	if err != nil {
-		log.Printf("Readdir failed for %s: %v", n.path, err)
+		log.Printf("Readdir failed for %s: %v", path, err)
 		return nil, p9errno(err, syscall.EIO)
 	}
 
@@ -595,7 +628,6 @@ func MountFUSE(mountpoint string, client *P9Client) (*fuse.Server, error) {
 	// Create root node
 	root := &NinePNode{
 		client: client,
-		path:   "/",
 	}
 
 	// Mount options

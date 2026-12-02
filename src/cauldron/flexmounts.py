@@ -440,11 +440,20 @@ def _source_present(entry):
     return source.is_dir()
 
 
-def reapply(container, warn=None):
+def reapply(container, warn=None, *, phase=None):
     """Re-apply recorded flex mounts, warning (not failing) on errors.
 
-    Dispatched by ``cauldron up`` at the backend's declared
-    :func:`flex_reapply_at` point.
+    ``phase`` selects which transports to handle when the caller knows where
+    it sits in the start sequence:
+
+    - ``None`` (default): handle both transports unconditionally.
+    - ``"pre-start"`` / ``"post-start"``: native binds are re-applied only at
+      the backend's advertised :func:`flex_reapply_at` point (a host bind
+      lands whether or not the target runs), while fuse mounts are re-applied
+      **only** after the target has started, since establishing the in-guest
+      FUSE mount requires a running target. This lets a stopped container's
+      fuse exports be re-established at start instead of being skipped, and
+      re-establishes a restarted container's client that the restart killed.
     """
     if warn is None:
         warn = warnings.warn
@@ -456,14 +465,17 @@ def reapply(container, warn=None):
     if not entries:
         return
     rt = _flex_backend()
+    advertised = flex_reapply_at(rt)
+    handle_native = phase is None or phase == advertised
+    handle_fuse = phase is None or phase == "post-start"
     native_entries = [e for e in entries if e.get("via", NATIVE) == NATIVE]
     fuse_entries = [e for e in entries if e.get("via", NATIVE) == FUSE]
-    if native_entries:
+    if native_entries and handle_native:
         try:
             rt.flex_mount_reapply(container, native_entries, warn)
         except Exception as exc:
             warn(f"Flex mount re-apply failed: {exc}")
-    if fuse_entries:
+    if fuse_entries and handle_fuse:
         _flexfuse().reapply(container, fuse_entries, warn)
 
 

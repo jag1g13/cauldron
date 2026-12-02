@@ -38,16 +38,29 @@ def flex_home(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_podman_flex_fuse_mounts_binds_flex_root(flex_home):
+def test_podman_flex_fuse_mounts_binds_agent_and_bin(flex_home):
+    """Only the socket dir and client dir are shared, read-only.
+
+    The whole flex directory must NOT be bound: it also holds the manifest
+    (mounts.toml), which the workload user must not be able to rewrite.
+    """
     mounts = podman.flex_fuse_mounts("c1")
     assert mounts == [
         {
-            "source": str(flexmounts.flex_root("c1")),
-            "target": "/run/cauldron",
-            "options": "rw",
-        }
+            "source": str(flexfuse.agent_dir("c1")),
+            "target": "/run/cauldron/agent",
+            "options": "ro",
+        },
+        {
+            "source": str(flexfuse.client_dir("c1")),
+            "target": "/run/cauldron/bin",
+            "options": "ro",
+        },
     ]
     assert flexmounts.flex_root("c1").is_dir()
+    # The manifest must not be reachable through either shared path.
+    assert flexmounts.manifest_path("c1").parent != flexfuse.agent_dir("c1")
+    assert flexmounts.manifest_path("c1").parent != flexfuse.client_dir("c1")
 
 
 def test_podman_flex_fuse_devices_and_caps():

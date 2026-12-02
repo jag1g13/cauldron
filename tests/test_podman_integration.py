@@ -6,7 +6,9 @@ instead of asserting the exact command line.
 """
 
 import os
+import shlex
 import shutil
+import time
 import uuid
 
 import pytest
@@ -235,6 +237,87 @@ def test_fuse_transport_roundtrip(base_image, scratch, tmp_path, monkeypatch):
         file_entry, _ = flexmounts.add_mount(name, str(single), via="fuse")
         file_link = f"{flexmounts.MOUNTS_BASE}/rw/{file_entry['name']}"
         assert "key = 1" in podman.exec_capture(name, ["cat", file_link])
+
+        # --- vendored-client regression coverage (real agent + client) -------
+        # Non-ASCII name must survive the 9P walk verbatim (byte/string
+        # re-encoding bug turned "café.txt" into "cafÃ©.txt").
+        na = "café.txt"
+        na_link = os.path.join(link, na)
+        assert (
+            podman.exec_check(name, ["sh", "-c", f"printf hi > {shlex.quote(na_link)}"])
+            is True
+        )
+        assert na in os.listdir(src)
+        assert (src / na).read_text() == "hi"
+        assert podman.exec_capture(name, ["cat", na_link]) == "hi"
+
+        # rmdir needs AT_REMOVEDIR: an empty dir must remove; a non-empty one
+        # must fail (not be silently unlinked as a file).
+        sub = os.path.join(link, "sub")
+        assert (
+            podman.exec_check(
+                name,
+                [
+                    "sh",
+                    "-c",
+                    f"mkdir -p {shlex.quote(sub)} && printf x > "
+                    f"{shlex.quote(os.path.join(sub, 'f.txt'))}",
+                ],
+            )
+            is True
+        )
+        assert (src / "sub" / "f.txt").read_text() == "x"
+        assert podman.exec_check(name, ["sh", "-c", f"rmdir {shlex.quote(sub)}"]) is (
+            False  # not empty yet
+        )
+        assert (
+            podman.exec_check(
+                name,
+                [
+                    "sh",
+                    "-c",
+                    f"rm {shlex.quote(os.path.join(sub, 'f.txt'))} && "
+                    f"rmdir {shlex.quote(sub)}",
+                ],
+            )
+            is True
+        )
+        assert not (src / "sub").exists()
+
+        # rename must leave the inode reachable at the NEW path through the
+        # mount (cached-path staleness would walk the old host path and fail).
+        a_link = os.path.join(link, "a.txt")
+        b_link = os.path.join(link, "b.txt")
+        assert (
+            podman.exec_check(name, ["sh", "-c", f"printf R > {shlex.quote(a_link)}"])
+            is True
+        )
+        assert (
+            podman.exec_check(
+                name, ["sh", "-c", f"mv {shlex.quote(a_link)} {shlex.quote(b_link)}"]
+            )
+            is True
+        )
+        assert (src / "b.txt").read_text() == "R"
+        assert not (src / "a.txt").exists()
+        assert podman.exec_capture(name, ["cat", b_link]) == "R"
+
+        # touch -m changes only mtime; atime must be preserved (the shared
+        # times path used to clobber the unrequested timestamp with "now").
+        mt_link = os.path.join(link, "mt.txt")
+        assert (
+            podman.exec_check(name, ["sh", "-c", f"printf t > {shlex.quote(mt_link)}"])
+            is True
+        )
+        podman.exec_check(
+            name, ["sh", "-c", f"touch -a -t 200101010101 {shlex.quote(mt_link)}"]
+        )
+        podman.exec_check(
+            name, ["sh", "-c", f"touch -m -t 200501010101 {shlex.quote(mt_link)}"]
+        )
+        mt_stat = (src / "mt.txt").stat()
+        assert time.gmtime(mt_stat.st_atime).tm_year == 2001
+        assert time.gmtime(mt_stat.st_mtime).tm_year == 2005
 
         flexmounts.remove_mount(name, file_entry["name"])
         assert podman.exec_capture(name, ["test", "-e", file_link]) is None

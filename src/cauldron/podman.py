@@ -837,20 +837,31 @@ def flex_mount_cleanup(container, entries):
 def flex_fuse_mounts(container):
     """Creation-time mounts for the fuse transport.
 
-    The whole host flex directory is bound (not the socket file), so agent
-    socket rotation stays visible to the container (S4); it carries the
-    agent socket directory and the injected client binary.
+    Only the two subtrees the in-guest client actually needs are exposed, and
+    read-only: the agent socket directory and the injected client binary
+    directory. The whole flex directory is deliberately NOT bound — it also
+    holds ``mounts.toml`` (the manifest the agent serves); a writable bind
+    would let the workload user rewrite the manifest and make the agent export
+    arbitrary host paths (or flip a read-only export to writable). Binding the
+    agent *directory* (not the socket file) still keeps socket rotation visible
+    to the container (S4). The native rw/ro roots are bound separately by
+    :func:`flex_root_mounts`, so nothing else leaks through here.
     """
-    flexmounts.ensure_layout(container)
     from cauldron import flexfuse
 
+    flexmounts.ensure_layout(container)
     flexfuse.ensure_layout(container)
     return [
         {
-            "source": str(flexmounts.flex_root(container)),
-            "target": flexfuse.AGENT_BIND,
-            "options": "rw",
-        }
+            "source": str(flexfuse.agent_dir(container)),
+            "target": f"{flexfuse.AGENT_BIND}/agent",
+            "options": "ro",
+        },
+        {
+            "source": str(flexfuse.client_dir(container)),
+            "target": f"{flexfuse.AGENT_BIND}/bin",
+            "options": "ro",
+        },
     ]
 
 
@@ -929,6 +940,29 @@ def flex_fuse_entry_removed(container, entry):
 def flex_fuse_mount_active(container, entry):
     """The single FUSE mount carries every fuse export."""
     return _fuse_mounted(container)
+
+
+def flex_fuse_reset(container):
+    """Unmount the (possibly stale) in-guest FUSE mount.
+
+    Called by :func:`cauldron.flexfuse.ensure_ready` after the host agent is
+    (re)started: a client left attached to the previous, dead agent still shows
+    in ``/proc/mounts`` yet fails every operation, so it must be torn down
+    before a fresh client is launched. Best-effort; the caller ignores errors.
+    """
+    from cauldron import flexfuse
+
+    exec_capture(
+        container,
+        [
+            "sh",
+            "-c",
+            f"fusermount3 -u {flexfuse.FUSE_MNT} 2>/dev/null || "
+            f"fusermount -u {flexfuse.FUSE_MNT} 2>/dev/null || "
+            f"umount {flexfuse.FUSE_MNT} 2>/dev/null || true",
+        ],
+        user="0",
+    )
 
 
 # --------------------------------------------------------------------------

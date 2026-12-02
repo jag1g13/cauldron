@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hugelgupf/p9/p9"
+	"golang.org/x/sys/unix"
 )
 
 // P9Client wraps a p9 client connection with metadata
@@ -207,7 +210,7 @@ func (c *P9Client) ReadAt(fid uint32, offset uint64, count uint32) ([]byte, erro
 
 	data := make([]byte, count)
 	n, err := file.ReadAt(data, int64(offset))
-	if err != nil && n == 0 {
+	if err != nil && n == 0 && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
 
@@ -456,6 +459,30 @@ func (c *P9Client) Unlink(path string) error {
 	return nil
 }
 
+// Rmdir removes an empty directory by passing AT_REMOVEDIR to unlinkat.
+// Unlink (above) always sends zero flags, which the kernel rejects with
+// EISDIR for directories, so directory removal needs its own path.
+func (c *P9Client) Rmdir(path string) error {
+	c.attrCache.Invalidate(path)
+	c.attrCache.Invalidate(filepath.Dir(path))
+
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+
+	names := parsePath(dir)
+	_, parent, err := c.root.Walk(names)
+	if err != nil {
+		return fmt.Errorf("walk to parent %s failed: %w", dir, err)
+	}
+	defer parent.Close()
+
+	if err := parent.UnlinkAt(base, unix.AT_REMOVEDIR); err != nil {
+		return fmt.Errorf("rmdir %s failed: %w", path, err)
+	}
+
+	return nil
+}
+
 // Rename renames/moves a file
 func (c *P9Client) Rename(oldPath, newPath string) error {
 	// Invalidate all affected cache entries
@@ -546,23 +573,17 @@ func (c *P9Client) Chown(path string, uid, gid int) error {
 	return file.SetAttr(mask, attr)
 }
 
-// Utimens changes access and modification times
-func (c *P9Client) Utimens(path string, atime, mtime time.Time) error {
+// SetTimes applies a caller-built set-attr mask/attr pair for timestamp
+// updates. The FUSE layer decides which of atime/mtime (and whether "now")
+// is requested, so only the requested fields are sent to the host.
+func (c *P9Client) SetTimes(path string, mask p9.SetAttrMask, attr p9.SetAttr) error {
 	file, err := c.Walk(path)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
 
-	return file.SetAttr(
-		p9.SetAttrMask{ATime: true, ATimeNotSystemTime: true, MTime: true, MTimeNotSystemTime: true},
-		p9.SetAttr{
-			ATimeSeconds:     uint64(atime.Unix()),
-			ATimeNanoSeconds: uint64(atime.Nanosecond()),
-			MTimeSeconds:     uint64(mtime.Unix()),
-			MTimeNanoSeconds: uint64(mtime.Nanosecond()),
-		},
-	)
+	return file.SetAttr(mask, attr)
 }
 
 // Symlink creates a symbolic link
@@ -682,31 +703,18 @@ func parsePath(path string) []string {
 		return []string{}
 	}
 
-	// Remove leading/trailing slashes
-	path = path[1:]
-	if len(path) > 0 && path[len(path)-1] == '/' {
-		path = path[:len(path)-1]
-	}
-
+	path = strings.Trim(path, "/")
 	if path == "" {
 		return []string{}
 	}
 
-	// Split on /
+	// Split on / ; Split never re-encodes bytes, so multi-byte (non-ASCII)
+	// name components are preserved verbatim.
 	parts := []string{}
-	current := ""
-	for i := 0; i < len(path); i++ {
-		if path[i] == '/' {
-			if current != "" {
-				parts = append(parts, current)
-				current = ""
-			}
-		} else {
-			current += string(path[i])
+	for _, p := range strings.Split(path, "/") {
+		if p != "" {
+			parts = append(parts, p)
 		}
-	}
-	if current != "" {
-		parts = append(parts, current)
 	}
 
 	return parts

@@ -375,14 +375,20 @@ def _setup_flex_mounts(container, cfg):
 
     flexmounts.ensure_layout(container)
     if flexmounts.flex_reapply_at(rt) == "pre-start":
-        flexmounts.reapply(container, warn=_flex_warn)
+        flexmounts.reapply(container, warn=_flex_warn, phase="pre-start")
     return rt
 
 
 def _flex_post_start(container, rt):
-    """Dispatch the post-start reapply for a container just started."""
-    if rt is not None and flexmounts.flex_reapply_at(rt) == "post-start":
-        flexmounts.reapply(container, warn=_flex_warn)
+    """Dispatch post-start reapply for a container just started.
+
+    Native binds land at the backend's advertised phase (handled in the
+    pre-start dispatch above for pre-start backends); fuse mounts are always
+    re-established here, because the in-guest FUSE client needs a running
+    target and is torn down by a restart.
+    """
+    if rt is not None:
+        flexmounts.reapply(container, warn=_flex_warn, phase="post-start")
 
 
 def _flex_refuse_if_unsupported():

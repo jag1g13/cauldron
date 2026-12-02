@@ -1132,6 +1132,28 @@ def flex_fuse_mount_active(container, entry):
     return _fuse_mounted(container)
 
 
+def flex_fuse_reset(container):
+    """Unmount the (possibly stale) in-guest FUSE mount after an agent restart.
+
+    A client left attached to the previous, dead agent still appears in
+    ``/proc/mounts`` yet fails every operation, so it is torn down before a
+    fresh client is launched. Best-effort; the caller ignores errors.
+    """
+    from cauldron import flexfuse
+
+    exec_capture(
+        container,
+        [
+            "sh",
+            "-c",
+            f"fusermount3 -u {flexfuse.FUSE_MNT} 2>/dev/null || "
+            f"fusermount -u {flexfuse.FUSE_MNT} 2>/dev/null || "
+            f"umount {flexfuse.FUSE_MNT} 2>/dev/null || true",
+        ],
+        user="0",
+    )
+
+
 # --------------------------------------------------------------------------
 # VSCode Remote-SSH proxy
 # --------------------------------------------------------------------------

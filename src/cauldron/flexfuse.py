@@ -22,6 +22,7 @@ The two Go components are built on demand by :mod:`cauldron.flexbuild`; a
 missing Go toolchain surfaces as an actionable ``FlexBuildError``.
 """
 
+import filecmp
 import os
 import shutil
 import signal
@@ -110,7 +111,11 @@ def _await_mount(rt, container, entry, timeout=5.0):
 
 
 def mount_add(container, entry, target):
-    """Register a fuse export; returns APPLIED or DEFERRED."""
+    """Register a fuse export; returns APPLIED or DEFERRED.
+
+    Raises ``RuntimeError`` if the in-guest mount never becomes ready, after
+    reversing the provisional symlink, so the caller records no broken export.
+    """
     from cauldron import flexmounts
 
     rt = _flex_backend()
@@ -118,7 +123,15 @@ def mount_add(container, entry, target):
         return flexmounts.DEFERRED
     ensure_ready(container)
     _hook(rt, "flex_fuse_entry_added", container, entry)
-    _await_mount(rt, container, entry)
+    if not _await_mount(rt, container, entry):
+        try:
+            _hook(rt, "flex_fuse_entry_removed", container, entry)
+        except Exception:
+            pass
+        raise RuntimeError(
+            f"flex FUSE mount did not become ready for export {entry['name']!r}; "
+            "check /tmp/cauldron-9pfuse.out inside the target"
+        )
     return flexmounts.APPLIED
 
 
@@ -139,7 +152,12 @@ def reapply(container, entries, warn):
         ensure_ready(container)
         for entry in entries:
             _hook(rt, "flex_fuse_entry_added", container, entry)
-            _await_mount(rt, container, entry)
+            if not _await_mount(rt, container, entry):
+                warn(
+                    f"flex FUSE mount did not become ready for "
+                    f"{entry['name']!r}; check /tmp/cauldron-9pfuse.out inside "
+                    "the target"
+                )
     except Exception as exc:
         warn(f"Fuse flex mount re-apply failed: {exc}")
 
@@ -169,6 +187,27 @@ def ensure_ready(container):
     _inject_client(container, client_binary)
     if not agent_alive(container):
         start_agent(container, agent_binary)
+        # A freshly (re)started agent is a new server generation: any in-guest
+        # FUSE mount from the previous (dead) agent is stale — it still shows
+        # in /proc/mounts but every op fails. Drop it so the next entry_added
+        # brings up a client bound to the new agent (optional backend hook).
+        _reset_guest_mount(container)
+
+
+def _reset_guest_mount(container):
+    """Best-effort unmount of the in-guest FUSE mount after an agent restart.
+
+    Optional backend hook (``flex_fuse_reset``): absent on backends that do
+    not implement it, and failures are swallowed so startup is never blocked.
+    """
+    rt = _flex_backend()
+    reset = getattr(rt, "flex_fuse_reset", None)
+    if reset is None:
+        return
+    try:
+        reset(container)
+    except Exception:
+        pass
 
 
 def ensure_layout(container):
@@ -215,13 +254,24 @@ def prime_socket(container):
 
 
 def _inject_client(container, client_binary):
-    """Copy the built client into the per-target shared directory."""
+    """Copy the built client into the per-target shared directory.
+
+    Identity is decided by content, not size: two same-sized rebuilds must
+    still replace the injected file. The swap is atomic (write a sibling temp
+    then ``os.replace``) so a target that is mid-mount never observes a
+    half-written client.
+    """
     target = client_dir(container) / "9pfuse"
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_file() and target.stat().st_size == client_binary.stat().st_size:
+    if target.is_file() and filecmp.cmp(client_binary, target, shallow=False):
         return
-    shutil.copyfile(client_binary, target)
-    target.chmod(0o755)
+    tmp = target.parent / f"9pfuse.new.{os.getpid()}"
+    try:
+        shutil.copyfile(client_binary, tmp)
+        tmp.chmod(0o755)
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def agent_alive(container):

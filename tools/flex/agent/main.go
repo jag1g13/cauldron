@@ -731,15 +731,24 @@ func (f *fid) SetAttr(valid p9.SetAttrMask, attr p9.SetAttr) error {
 		}
 	}
 	if valid.ATime || valid.MTime {
+		// Default both fields to UTIME_OMIT so a request that changes only
+		// one timestamp (e.g. touch -m) never clobbers the other.
 		var ts [2]unix.Timespec
-		now := time.Now()
-		ts[0] = unix.Timespec{Sec: now.Unix(), Nsec: int64(now.Nanosecond())}
-		ts[1] = ts[0]
-		if valid.ATime && valid.ATimeNotSystemTime {
-			ts[0] = unix.Timespec{Sec: int64(attr.ATimeSeconds), Nsec: int64(attr.ATimeNanoSeconds)}
+		ts[0] = unix.Timespec{Sec: 0, Nsec: unix.UTIME_OMIT}
+		ts[1] = unix.Timespec{Sec: 0, Nsec: unix.UTIME_OMIT}
+		if valid.ATime {
+			if valid.ATimeNotSystemTime {
+				ts[0] = unix.Timespec{Sec: int64(attr.ATimeSeconds), Nsec: int64(attr.ATimeNanoSeconds)}
+			} else {
+				ts[0] = unix.Timespec{Sec: 0, Nsec: unix.UTIME_NOW}
+			}
 		}
-		if valid.MTime && valid.MTimeNotSystemTime {
-			ts[1] = unix.Timespec{Sec: int64(attr.MTimeSeconds), Nsec: int64(attr.MTimeNanoSeconds)}
+		if valid.MTime {
+			if valid.MTimeNotSystemTime {
+				ts[1] = unix.Timespec{Sec: int64(attr.MTimeSeconds), Nsec: int64(attr.MTimeNanoSeconds)}
+			} else {
+				ts[1] = unix.Timespec{Sec: 0, Nsec: unix.UTIME_NOW}
+			}
 		}
 		if err := unix.UtimesNanoAt(fd, "", ts[:], unix.AT_EMPTY_PATH); err != nil {
 			return err
