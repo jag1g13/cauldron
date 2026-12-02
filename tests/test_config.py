@@ -842,6 +842,49 @@ allowed = [ { a.example = "maybe" } ]
         config.load_config(project_dir)
 
 
+def test_network_allowed_string_rejected(tmp_path, monkeypatch):
+    # A bare string must not fold into per-character rules.
+    project_dir = _write_network_configs(
+        tmp_path,
+        monkeypatch,
+        "",
+        """
+[network]
+allowed = "localhost"
+""",
+    )
+    with pytest.raises(ValueError, match="list of rules"):
+        config.load_config(project_dir)
+
+
+def test_network_allowed_global_string_rejected(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(
+        tmp_path,
+        monkeypatch,
+        """
+[network]
+allowed = "localhost"
+""",
+        "",
+    )
+    with pytest.raises(ValueError, match="list of rules"):
+        config.load_config(project_dir)
+
+
+def test_network_allowed_table_rejected(tmp_path, monkeypatch):
+    project_dir = _write_network_configs(
+        tmp_path,
+        monkeypatch,
+        "",
+        """
+[network]
+allowed = { a.example = "open" }
+""",
+    )
+    with pytest.raises(ValueError, match="list of rules"):
+        config.load_config(project_dir)
+
+
 def test_network_multi_key_rule_rejected(tmp_path, monkeypatch):
     project_dir = _write_network_configs(
         tmp_path,

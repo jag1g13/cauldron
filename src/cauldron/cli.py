@@ -390,7 +390,8 @@ def _prepare_egress(cfg, project_dir, policy):
     spec = egress.reconcile(project_dir, policy, backend_type, warn=_egress_warn)
     egress.ensure_network(spec)
     if policy["mode"] == "enforce" and backend_type == "podman":
-        if egress.probe_raw_egress(spec):
+        verdict = egress.probe_raw_egress(spec)
+        if verdict == "leak":
             raise click.ClickException(
                 "Enforcement probe failed: a container attached only to the "
                 "private egress network still reached the internet by raw IP "
@@ -398,10 +399,20 @@ def _prepare_egress(cfg, project_dir, policy):
                 'connections). mode = "enforce" cannot hold on this host; '
                 'use mode = "steer".'
             )
-    if spec["changed"] or not podman.container_running(spec["container"]):
+        if verdict != "blocked":
+            raise click.ClickException(
+                "Enforcement probe inconclusive: Cauldron could not confirm "
+                "that the private egress network blocks raw-IP traffic (the "
+                "probe failed to run or its result could not be read as a "
+                'blocked connection). Refusing to start an "enforce" target '
+                'it cannot prove is isolated; re-run, or use mode = "steer".'
+            )
+    if egress.needs_restart(spec):
         click.echo(f"Starting egress gateway {spec['container']}...")
         egress.start_gateway(spec)
-    return spec, egress.target_settings(spec, backend_type)
+    return spec, egress.target_settings(
+        spec, backend_type, config.container_network(cfg)
+    )
 
 
 def _start_project_container(container, build=False, no_build=False, restart=False):
@@ -436,16 +447,26 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
     egress_settings = None
     if policy:
         egress_spec, egress_settings = _prepare_egress(cfg, project_dir, policy)
-        if (
-            backend.active().container_exists(container)
-            and (applied := egress.applied_target_hash(egress_spec)) is not None
-            and applied != egress_spec["hash"]
-        ):
-            _egress_warn(
-                "egress policy changed since this container was created; it "
-                "still carries the old injected settings — recreate it with "
-                "`cauldron up --build`"
-            )
+        if backend.active().container_exists(container):
+            applied = egress.applied_target_hash(egress_spec)
+            if applied != egress_spec["hash"]:
+                if policy["mode"] == "enforce":
+                    reason = (
+                        "under a different egress policy"
+                        if applied
+                        else "without enforced egress"
+                    )
+                    raise click.ClickException(
+                        f'mode = "enforce" cannot be applied to the existing '
+                        f"container {container}: it was created {reason} and "
+                        "still has unrestricted networking. Recreate it with "
+                        "`cauldron up --build`."
+                    )
+                _egress_warn(
+                    "egress policy changed since this container was created; "
+                    "it still carries the old injected settings — recreate it "
+                    "with `cauldron up --build`"
+                )
 
     if backend.active().container_exists(container):
         if restart:
@@ -715,8 +736,16 @@ def stop(name):
 def rm(name, force, purge_logs):
     """Remove the project's container."""
     container = project.container_name(override=name)
+    project_dir = project.project_dir()
 
     if not backend.active().container_exists(container):
+        # The target may already be gone (a build that failed after the
+        # gateway started, or an `egress reload` that created a gateway with
+        # no target yet). Still reclaim any recorded egress state, then report
+        # the container as absent rather than stranding the gateway/network.
+        if egress.project_state_dir(project_dir).is_dir():
+            egress.teardown(project_dir, purge_logs=purge_logs)
+            click.echo("Egress gateway and private network removed.")
         raise click.ClickException(f"Container '{container}' does not exist.")
 
     if backend.active().container_running(container) and not force:
@@ -729,7 +758,6 @@ def rm(name, force, purge_logs):
     if not backend.active().remove_container(container, force=force):
         raise click.ClickException(f"Failed to remove container {container}.")
 
-    project_dir = project.project_dir()
     if egress.project_state_dir(project_dir).is_dir():
         egress.teardown(project_dir, purge_logs=purge_logs)
         click.echo("Egress gateway and private network removed.")
@@ -744,6 +772,17 @@ def rm(name, force, purge_logs):
 def ps(all_containers):
     """List Cauldron-managed containers."""
     containers = backend.active().list_containers(all_containers=all_containers)
+
+    # Egress gateways always run in host Podman, even for smolvm projects, so
+    # a smolvm `ps` (which lists machines only) would hide them. Merge any
+    # host-Podman gateways the active backend did not report.
+    if backend.active() is not podman:
+        seen = {c["name"] for c in containers}
+        for gw in podman.list_containers(all_containers=all_containers):
+            name = gw["name"]
+            if name.startswith(f"{egress.GATEWAY_PREFIX}-") and name not in seen:
+                containers.append(gw)
+                seen.add(name)
 
     # Egress gateways are infrastructure, not projects: they are counted in
     # the footer rather than listed as rows.
@@ -859,7 +898,13 @@ def status():
     if not policy:
         raise click.ClickException("No [network] egress policy is configured.")
     backend_type = config.backend_type(cfg)
-    state = egress.gateway_status(project_dir, policy, backend_type, warn=_egress_warn)
+    state = egress.gateway_status(
+        project_dir,
+        policy,
+        backend_type,
+        warn=_egress_warn,
+        container_network=config.container_network(cfg),
+    )
     click.echo(f"Project: {project_dir}")
     click.echo(f"Backend: {state['backend']}  Mode: {state['mode']}")
     if state["mode"] == "steer":
@@ -933,7 +978,7 @@ def reload():
     spec = egress.reconcile(
         project_dir, policy, config.backend_type(cfg), warn=_egress_warn
     )
-    if spec["changed"] or not podman.container_running(spec["container"]):
+    if egress.needs_restart(spec):
         egress.ensure_network(spec)
         egress.start_gateway(spec)
         click.echo(f"Egress gateway {spec['container']} restarted.")

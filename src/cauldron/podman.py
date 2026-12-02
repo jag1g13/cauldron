@@ -633,17 +633,29 @@ def run_gateway(name, image, networks, mounts=None, dns=None, publish=None):
 
 
 def probe_egress(network, image, url):
-    """Return True when a container on the network reaches url (a leak).
+    """Probe raw egress from a network; return "leak", "blocked" or "error".
 
     The throwaway container dials a literal address so the probe does not
-    depend on DNS; a failing curl means no raw egress, which is the outcome
-    enforce mode needs. The gateway image's entrypoint is the Squid start
-    script, so the probe overrides it to run curl itself.
+    depend on DNS; the container runs curl directly (the gateway image's
+    entrypoint is overridden). The result is classified from curl's exit code
+    so an inconclusive probe is never mistaken for proof of isolation:
+
+    - ``0``  -> curl reached the target: raw egress leaks (a "leak").
+    - ``7``  -> could not connect; ``28`` -> connect timeout: the connection
+      was blocked, which is what enforce mode requires (a "blocked").
+    - anything else -> the probe did not demonstrate anything: a launch error
+      (125/126/127) or a post-connect failure we cannot classify as blocked.
+      Callers must treat this as an enforcement failure ("error").
     """
     args = ["run", "--rm", "--network", network, "--entrypoint", "curl", image]
     args.extend(["-sS", "--connect-timeout", str(EGRESS_PROBE_TIMEOUT)])
     args.extend(["--max-time", str(EGRESS_PROBE_TIMEOUT + 5), url])
-    return _run(args, quiet=True).returncode == 0
+    returncode = _run(args, quiet=True).returncode
+    if returncode == 0:
+        return "leak"
+    if returncode in (7, 28):
+        return "blocked"
+    return "error"
 
 
 def list_containers(all_containers=False):

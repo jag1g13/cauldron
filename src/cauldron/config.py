@@ -269,7 +269,23 @@ def _merge_network(global_network, project_network, warn):
     Scalar keys merge key-by-key with the project winning. ``allowed`` rules
     are merged by domain, a project rule overriding a global rule for the
     same domain with a warning (the ``known_hosts`` pattern).
+
+    Each source's ``allowed`` is validated as a list *before* it is iterated:
+    iterating a bare string would otherwise fold a host like ``"localhost"``
+    into individual character rules, and a table would merge as its keys while
+    dropping the rule kinds, neither of which the merged-value validation in
+    ``_validate_network`` would then get to see.
     """
+    for source_name, source in (
+        ("global", global_network),
+        ("project", project_network),
+    ):
+        if "allowed" in source and not isinstance(source["allowed"], list):
+            raise ValueError(
+                f"[{source_name}] network allowed must be a list of rules, "
+                f"got {type(source['allowed']).__name__}"
+            )
+
     merged = {key: value for key, value in global_network.items() if key != "allowed"}
     for key, value in project_network.items():
         if key != "allowed":

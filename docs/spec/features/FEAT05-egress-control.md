@@ -308,43 +308,41 @@ where users will see them:
 ## Backend enforcement transports
 
 Per-backend specifics behind the shared control plane, mirroring FEAT04's
-contract/transport split.
+contract/transport split. The gateway container always runs on the host Podman;
+the smolvm backend therefore requires Podman on the host even for machine
+projects (it already does — it builds the machine's rootfs image).
 
 ### smolvm (primary)
 
-- **steer**: machine networking is unchanged (`--net`); the guest receives
-  injected proxy env and a resolv.conf pointing at the host-side gateway
-  reachable through the slirp gateway address, plus the build-time CA as
-  today (images are built by host Podman before handoff, so CA injection
-  needs no smolvm-specific work). Requires spike S2: the guest can reach a
-  host listener on the proxy and DNS ports.
-- **enforce**: withheld until S2/S3 establish that either (a) smolvm offers
-  a host-side egress hook (documented option, `--net` variant, or port
-  control) Cauldron can use, or (b) a gateway container run by **rootful
-  nested Podman inside the machine** can own the guest's egress path with an
-  internal-network attach for nested workloads, with the gateway image
-  handed into the guest by the agreed mechanism (S3). Until then,
-  `mode = "enforce"` on smolvm is a clean error, and `egress status` prints
-  the capability verdict.
+- **steer**: the machine runs on smolvm's `--net-backend virtio-net`, so the
+  guest can reach a host listener: the gateway publishes the proxy on
+  `127.0.0.1:<published_port>` and the guest reaches it as
+  `100.96.0.1:<published_port>`. Injected proxy env points there; no guest DNS
+  injection is needed (the guest resolves names itself and CONNECTs to the
+  proxy). The egress CA is baked into the project image at build time (host
+  Podman builds the rootfs tar) and `NODE_EXTRA_CA_CERTS` is injected
+  additively, so the image's own trust roots are preserved. Spike S2.
+- **enforce**: smolvm's native `--allow-host-pattern` hostname allowlist, with
+  no gateway hop and no injection. `readonly` degrades to `open` (the native
+  filter cannot methods-filter inside TLS). An empty allowlist is refused:
+  the native allowlist cannot express deny-all, so an empty list would leave
+  the target unrestricted. Spike S3.
 
 ### podman
 
-- **steer**: unchanged attach (today's network); injected proxy env,
-  `--dns <gateway>` on container creation, build-time CA. The gateway is
-  reachable on the private network it shares with the container (rootless
-  networks give each container its own loopback, so the gateway must not
-  rely on a loopback listener — verified in S1).
-- **enforce**: candidate transports to be settled by spike S1 — an
-  `--internal` private network shared with the gateway (rootless netavark/
-  pasta support?), pasta/slirp4netns options that suppress the userspace
-  stack's outbound while keeping the shared network, or nftables rules in
-  the container's namespace via `podman unshare`/`nsenter`. Whichever wins
-  must survive stop/start and report failure loudly at `up`, never degrade
-  to steer silently.
-
-Both backends host the gateway container on the host Podman; the smolvm
-backend therefore requires Podman to exist on the host even for machine
-projects (it already does — it builds the machine's rootfs image).
+- **steer**: the container keeps its configured network attachment and is
+  additionally attached to the private egress network (primary route stays on
+  the configured network). Injected proxy env and `--dns <gateway>` on creation
+  steer app traffic through the gateway; the egress CA is baked at build time.
+  `network = "host"` (or `podman_socket`) bypasses steering and is warned about.
+  The gateway is reachable on the shared private network it shares with the
+  container, so it must not rely on a loopback listener (verified in S1).
+- **enforce**: an `--internal`, `--disable-dns` private network shared with the
+  dual-homed gateway; the target is attached to the private network only, with
+  DNS and proxy injected. Because a nested runtime interception can defeat rootless
+  netavark isolation, `up` runs a raw-IP leak probe first and aborts if the
+  network still reaches the internet by raw IP — or if the probe is inconclusive
+  — rather than degrading to steer silently. Verified in S1.
 
 ## Security
 
@@ -371,9 +369,10 @@ projects (it already does — it builds the machine's rootfs image).
   `podman_socket = true` is rejected at `up` — host networking bypasses the
   gateway outright, and the Podman socket lets target code create sibling
   containers with unrestricted networking (a rootful-socket escalation on
-  top). Steer mode with those options warns. smolvm ignores `network`
-  already; `podman_socket` is refused under `enforce` there too until S3's
-  outcome says otherwise.
+  top). Steer mode with those options warns. smolvm ignores `network` and
+  `podman_socket` entirely (its enforce is the native allowlist); on smolvm
+  `enforce` with an empty allowlist is also refused, since the native
+  allowlist cannot express deny-all.
 - **Logs are policy-visible data**: the access log records every attempted
   URL/domain, including denied ones, and lives under the user's
   `XDG_DATA_HOME`; `rotate-ca`-style housekeeping does not delete it —
@@ -451,23 +450,28 @@ integration tests skipped when facilities are absent.
   scalar override), entry validation errors, absence-of-table behaviour.
 - Control plane: config generation is a pure function of effective policy
   (golden-file tests for squid/dnsmasq output incl. deny-all footer and
-  leading-dot entries); reconcile restarts only on diff; atomic-write and
-  rollback paths; policy-hash staleness warnings.
+  leading-dot entries); reconcile restarts on an applied-hash mismatch
+  (policy, launch settings, or CA fingerprint); atomic-write and rollback
+  paths; policy-hash staleness warnings.
 - CA: generation idempotence, key permissions, build-context injection,
   `rotate-ca` invalidation signalling.
 - Podman steer: expected `--dns`/proxy-env injection, gateway creation
-  arguments (dual-homed network), attach of the target to the private
-  network; recording fakes.
-- smolvm steer: expected guest env/resolv.conf injection and the S2
-  gateway address plumbing; enforcement refusal until S3 lands.
+  arguments (dual-homed network), attach of the target to the configured
+  network plus the private network; recording fakes.
+- smolvm steer: expected guest proxy-env injection over the virtio-net
+  backend and the published loopback gateway port (S2); smolvm enforce: the
+  native `--allow-host-pattern` allowlist, readonly→open degradation, and
+  refusal of an empty (deny-all) allowlist (S3).
 - Enforce (post-S1/S3): integration tests that a raw-IP `curl` from the
   target fails while a proxied allowlisted fetch succeeds, and
-  non-allowlisted fetches are denied and logged; skip cleanly when the
-  capability is absent.
+  non-allowlisted fetches are denied and logged; an inconclusive probe is
+  treated as an enforcement failure; skip cleanly when the capability is
+  absent.
 - CLI: `egress status` honesty (mode, enforced flag, degradation notes),
-  `egress logs` output, `egress reload` diff-driven restart, `rm`
-  teardown keeping logs/CA, refused combinations (`enforce` + host network
-  / `podman_socket`).
+  `egress logs` output, `egress reload` applied-hash-driven restart, `rm`
+  teardown keeping logs/CA (and reclaiming a gateway when the target is
+  already gone), refused combinations (`enforce` + host network /
+  `podman_socket`).
 
 ## Open questions
 

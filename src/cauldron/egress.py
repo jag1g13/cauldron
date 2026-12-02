@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import subprocess
+import time
 import warnings
 
 from cauldron import podman
@@ -32,6 +33,9 @@ SYSTEM_CA_BUNDLES = (
     "/etc/pki/tls/certs/ca-bundle.crt",
     "/etc/ssl/cert.pem",
 )
+SUBNET_THIRD_SPAN = 250
+PORT_BASE = 41000
+PORT_SPAN = 2000
 
 
 def state_dir():
@@ -51,6 +55,19 @@ def ca_dir():
 
 def ca_crt_path():
     return ca_dir() / "ca.crt"
+
+
+def ca_fingerprint():
+    """Return a fingerprint of the host CA cert, or "" when it is absent.
+
+    Folded into the desired-state hash so rotating the CA invalidates a
+    running gateway's applied state and reconciliation restarts it (the
+    gateway keeps signing with its in-memory CA until it is restarted).
+    """
+    crt = ca_crt_path()
+    if crt.is_file():
+        return hashlib.sha256(crt.read_bytes()).hexdigest()
+    return ""
 
 
 def trust_dir():
@@ -76,9 +93,18 @@ def gateway_names(key):
     return f"{GATEWAY_PREFIX}-{key}", f"{GATEWAY_PREFIX}-{key}-net"
 
 
-def subnet_for(key):
-    """Return the deterministic IPv4 plan derived from a project key."""
-    third = 1 + int(key, 16) % 250
+def _third_seed(key):
+    """Return the hash-derived subnet third octet (1..SUBNET_THIRD_SPAN)."""
+    return 1 + int(key, 16) % SUBNET_THIRD_SPAN
+
+
+def _port_seed(key):
+    """Return the hash-derived published proxy port (PORT_BASE..+SPAN)."""
+    return PORT_BASE + int(key, 16) % PORT_SPAN
+
+
+def _subnet_from_third(third):
+    """Return the IPv4 plan dict for a subnet third octet."""
     net = ipaddress.IPv4Network(f"10.89.{third}.0/24")
     return {
         "subnet": str(net),
@@ -88,9 +114,80 @@ def subnet_for(key):
     }
 
 
+def subnet_for(key):
+    """Return the deterministic IPv4 plan derived from a project key."""
+    return _subnet_from_third(_third_seed(key))
+
+
 def published_port(key):
     """Return the host loopback port the proxy is published on for smolvm."""
-    return 41000 + int(key, 16) % 2000
+    return _port_seed(key)
+
+
+def allocations_path():
+    """Return the host-wide subnet/port allocation ledger path."""
+    return state_dir() / "allocations.json"
+
+
+def load_allocations():
+    """Return the persisted project->allocation ledger, or {} when absent."""
+    try:
+        data = json.loads(allocations_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _resolve_third_port(key, ledger):
+    """Return a key's (subnet third, published port), avoiding other keys.
+
+    A key already in the ledger keeps its recorded allocation (first come,
+    first served). Otherwise the hash-derived seed is the first candidate,
+    linearly probing forward past the values already claimed by *other*
+    projects so two distinct projects never share a subnet or a published
+    loopback port.
+    """
+    entry = ledger.get(key)
+    if isinstance(entry, dict) and "third" in entry and "port" in entry:
+        return entry["third"], entry["port"]
+    taken_thirds = {
+        e["third"]
+        for k, e in ledger.items()
+        if k != key and isinstance(e, dict) and "third" in e
+    }
+    taken_ports = {
+        e["port"]
+        for k, e in ledger.items()
+        if k != key and isinstance(e, dict) and "port" in e
+    }
+    third = _third_seed(key)
+    for _ in range(SUBNET_THIRD_SPAN):
+        if third not in taken_thirds:
+            break
+        third = 1 + (third % SUBNET_THIRD_SPAN)
+    port = _port_seed(key)
+    for _ in range(PORT_SPAN):
+        if port not in taken_ports:
+            break
+        port = PORT_BASE + ((port - PORT_BASE + 1) % PORT_SPAN)
+    return third, port
+
+
+def resolve_allocation(key):
+    """Return a key's (third, port) as currently allocated, without writing."""
+    return _resolve_third_port(key, load_allocations())
+
+
+def claim_allocation(key):
+    """Persist a key's subnet/port allocation (allocating on first use)."""
+    ledger = load_allocations()
+    third, port = _resolve_third_port(key, ledger)
+    if ledger.get(key) != {"third": third, "port": port}:
+        ledger[key] = {"third": third, "port": port}
+        path = allocations_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(ledger))
+    return third, port
 
 
 def ensure_ca():
@@ -221,8 +318,26 @@ def ensure_gateway_image():
     return tag
 
 
+def _is_loopback(address):
+    """Return True when an address is loopback (unusable from the gateway)."""
+    try:
+        return ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        return False
+
+
+def _drop_loopback(servers):
+    """Drop loopback nameservers a container cannot reach as upstreams."""
+    return [s for s in servers if not _is_loopback(s)]
+
+
 def _host_resolvers():
-    """Return the host's resolv.conf nameservers, or the built-in defaults."""
+    """Return the host's routable resolv.conf nameservers, or the defaults.
+
+    A loopback stub (e.g. systemd-resolved's 127.0.0.53) is dropped: copied
+    into the gateway it would point Squid at its own container instead of a
+    real resolver.
+    """
     servers = []
     try:
         text = pathlib.Path("/etc/resolv.conf").read_text()
@@ -232,12 +347,13 @@ def _host_resolvers():
         parts = line.split()
         if len(parts) >= 2 and parts[0] == "nameserver":
             servers.append(parts[1])
-    return servers or list(DEFAULT_UPSTREAM_DNS)
+    return _drop_loopback(servers) or list(DEFAULT_UPSTREAM_DNS)
 
 
 def upstream_dns(policy):
     """Return the gateway's upstream resolver addresses for a policy."""
-    return list(policy["dns"]) or _host_resolvers()
+    servers = _drop_loopback(list(policy["dns"])) if policy["dns"] else []
+    return servers or _host_resolvers()
 
 
 def interception_available(policy, backend_type):
@@ -301,12 +417,12 @@ def render_squid_conf(policy, upstream, interception, header="", footer=""):
     if readonly_domains:
         lines.append("acl allowed_readonly dstdomain " + " ".join(readonly_domains))
     if interception:
-        lines += [
-            "",
-            "ssl_bump splice allowed_open",
-            "ssl_bump bump allowed_readonly",
-            "ssl_bump splice all",
-        ]
+        lines += [""]
+        if open_domains:
+            lines.append("ssl_bump splice allowed_open")
+        if readonly_domains:
+            lines.append("ssl_bump bump allowed_readonly")
+        lines.append("ssl_bump splice all")
     lines += [
         "",
         "http_access deny !Safe_ports",
@@ -370,9 +486,36 @@ def read_override(directory, name):
     return path.read_text() if path.is_file() else ""
 
 
-def policy_hash(policy, squid_conf, dnsmasq_conf):
-    """Return the desired-state hash for a rendered policy."""
-    blob = json.dumps(policy, sort_keys=True) + squid_conf + dnsmasq_conf
+def policy_hash(
+    policy,
+    squid_conf,
+    dnsmasq_conf,
+    image="",
+    published_port=None,
+    backend_type="",
+    ca="",
+):
+    """Return the desired-state hash for a rendered policy.
+
+    The hash covers the rendered configs *and* the gateway launch settings
+    (image, published loopback port, backend) and the CA fingerprint, so a
+    change to any of them — not just a file diff — marks a running gateway as
+    stale and forces a restart.
+    """
+    blob = (
+        json.dumps(
+            {
+                "policy": policy,
+                "image": image,
+                "published_port": published_port,
+                "backend_type": backend_type,
+                "ca": ca,
+            },
+            sort_keys=True,
+        )
+        + squid_conf
+        + dnsmasq_conf
+    )
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
@@ -382,27 +525,39 @@ def render_state(project_dir, policy, backend_type, warn=None):
     key = project_key(project_dir)
     container, network = gateway_names(key)
     state = project_state_dir(project_dir, key)
+    third, port = resolve_allocation(key)
+    subnet = _subnet_from_third(third)
     interception = interception_available(policy, backend_type)
     upstream = upstream_dns(policy)
     header = read_override(state / "squid", "squid-header.conf")
     footer = read_override(state / "squid", "squid-footer.conf")
     squid_conf = render_squid_conf(policy, upstream, interception, header, footer)
-    dnsmasq_conf = render_dnsmasq_conf(subnet_for(key)["container_ip"])
+    dnsmasq_conf = render_dnsmasq_conf(subnet["container_ip"])
     steer_on_smolvm = backend_type == "smolvm" and policy["mode"] == "steer"
+    publish = port if steer_on_smolvm else None
+    image = gateway_image_tag()
     return {
         "key": key,
         "container": container,
         "network": network,
-        "subnet": subnet_for(key),
+        "subnet": subnet,
         "state_dir": state,
-        "image": gateway_image_tag(),
+        "image": image,
         "policy": policy,
         "interception": interception,
         "dns": upstream,
-        "published_port": published_port(key) if steer_on_smolvm else None,
+        "published_port": publish,
         "squid_conf": squid_conf,
         "dnsmasq_conf": dnsmasq_conf,
-        "hash": policy_hash(policy, squid_conf, dnsmasq_conf),
+        "hash": policy_hash(
+            policy,
+            squid_conf,
+            dnsmasq_conf,
+            image=image,
+            published_port=publish,
+            backend_type=backend_type,
+            ca=ca_fingerprint(),
+        ),
         "backend_type": backend_type,
     }
 
@@ -411,6 +566,21 @@ def applied_hash(spec):
     """Return the hash the running gateway was started under, or None."""
     marker = spec["state_dir"] / "policy.hash"
     return marker.read_text().strip() if marker.is_file() else None
+
+
+def needs_restart(spec):
+    """Return True when the gateway is absent or not up to the desired hash.
+
+    Compares the gateway's applied hash (recorded when it was started) with
+    the freshly rendered desired hash, so a policy edit made by another
+    command (``check`` rewrites the files without restarting), a CA rotation,
+    or a backend/launch-settings change all force a restart — a plain file
+    diff would miss every one of them.
+    """
+    return (
+        not podman.container_running(spec["container"])
+        or applied_hash(spec) != spec["hash"]
+    )
 
 
 def applied_target_hash(spec):
@@ -432,6 +602,9 @@ def reconcile(project_dir, policy, backend_type, warn=None):
     the caller restarts the gateway when it is True or the gateway is not
     running.
     """
+    ensure_ca()
+    claim_allocation(project_key(project_dir))
+    refresh_trust()
     spec = render_state(project_dir, policy, backend_type, warn)
     state = spec["state_dir"]
     (state / "squid").mkdir(parents=True, exist_ok=True)
@@ -449,8 +622,6 @@ def reconcile(project_dir, policy, backend_type, warn=None):
             tmp.replace(name)
             changed = True
 
-    ensure_ca()
-    refresh_trust()
     spec["image"] = ensure_gateway_image()
     spec["changed"] = changed
     return spec
@@ -476,6 +647,28 @@ def ensure_network(spec):
     )
     if result.returncode != 0:
         raise RuntimeError(f"egress network create failed: {result.stderr}")
+
+
+def _wait_gateway_ready(container, timeout=8.0, interval=0.4):
+    """Wait until the gateway container is up and has stayed up.
+
+    The container's foreground process *is* Squid (the start script execs it),
+    so a container that dies — e.g. Squid rejected the rendered config — stops
+    being ``running`` shortly after launch. Confirming it is still running
+    across a settle window proves it booted before the target is allowed to
+    start against it, instead of trusting a detached ``run`` return code.
+    """
+    deadline = time.monotonic() + timeout
+    stable = 0
+    while time.monotonic() < deadline:
+        if podman.container_running(container):
+            stable += 1
+            if stable >= 2:
+                return
+        else:
+            stable = 0
+        time.sleep(interval)
+    raise RuntimeError(f"egress gateway {container} did not stay running")
 
 
 def start_gateway(spec):
@@ -517,6 +710,7 @@ def start_gateway(spec):
     )
     if result.returncode != 0:
         raise RuntimeError(f"egress gateway start failed: {result.stderr}")
+    _wait_gateway_ready(spec["container"])
     (state / "policy.hash").write_text(spec["hash"] + "\n")
     return result
 
@@ -556,7 +750,7 @@ def teardown(project_dir, purge_logs=False):
 
 
 def probe_raw_egress(spec):
-    """Return True when the private network leaks raw-IP egress (unsafe)."""
+    """Return the raw-IP egress probe verdict: "leak", "blocked" or "error"."""
     return podman.probe_egress(spec["network"], spec["image"], PROBE_URL)
 
 
@@ -571,22 +765,32 @@ def _proxy_env(base_url):
 
 
 def _ca_env():
-    """Return the CA-trust variables for the mounted trust directory."""
-    bundle = f"{TARGET_TRUST_MOUNT}/ca-bundle.crt"
-    return {
-        "SSL_CERT_FILE": bundle,
-        "REQUESTS_CA_BUNDLE": bundle,
-        "CURL_CA_BUNDLE": bundle,
-        "NODE_EXTRA_CA_CERTS": f"{TARGET_TRUST_MOUNT}/ca.crt",
-    }
+    """Return the additive CA-trust variables for the mounted trust dir.
+
+    Only ``NODE_EXTRA_CA_CERTS`` is injected, because Node *appends* it to the
+    image's own trust store. OpenSSL/curl/requests variables are deliberately
+    not set: those *replace* the store wholesale, so pointing them at a
+    host-derived bundle would drop a target image's own roots (e.g. an
+    internal CA baked into the image) whenever egress is enabled. The egress
+    CA is instead baked into the image at build time (``update-ca-certificates``
+    appends it to the image's store), preserving those roots.
+    """
+    return {"NODE_EXTRA_CA_CERTS": f"{TARGET_TRUST_MOUNT}/ca.crt"}
 
 
-def target_settings(spec, backend_type):
+def target_settings(spec, backend_type, container_network=None):
     """Return the transport and injection a target container needs.
 
     ``networks``/``dns`` feed the Podman runtime; ``net_backend`` and
     ``allow_hosts`` feed smolvm; ``env``/``mounts`` are the injected
     settings (empty when ``inject_env`` is false).
+
+    ``container_network`` is the project's configured ``[container] network``.
+    In steer mode it is preserved as the container's outbound attachment (the
+    private egress network is added alongside it, the configured one staying
+    primary) rather than being silently replaced by the default network; a
+    ``host`` network cannot carry the private attachment, so it is left as-is
+    and steering is bypassed (already surfaced by ``contradictory_options``).
     """
     policy = spec["policy"]
     settings = {
@@ -600,8 +804,13 @@ def target_settings(spec, backend_type):
     if backend_type == "podman":
         if policy["mode"] == "enforce":
             settings["networks"] = [spec["network"]]
+        elif container_network == "host":
+            # host networking cannot also carry the private egress network;
+            # leave the configured attachment untouched (best-effort steer).
+            settings["networks"] = None
         else:
-            settings["networks"] = [podman.DEFAULT_NETWORK, spec["network"]]
+            outbound = container_network or podman.DEFAULT_NETWORK
+            settings["networks"] = [outbound, spec["network"]]
         if policy["inject_env"]:
             settings["dns"] = [spec["subnet"]["container_ip"]]
             gateway = f"http://{spec['subnet']['container_ip']}:{PROXY_PORT}"
@@ -611,7 +820,9 @@ def target_settings(spec, backend_type):
                 {
                     "source": str(trust_dir()),
                     "target": TARGET_TRUST_MOUNT,
-                    "options": "ro",
+                    # shared relabel: the same trust dir is mounted into many
+                    # project containers, so it needs the ``z`` (not ``Z``) label.
+                    "options": "ro,z",
                 }
             )
     else:
@@ -658,6 +869,13 @@ def contradictory_options(policy, container_network, podman_socket, backend_type
             'mode = "enforce" cannot be combined with [container] network = "host"',
             [],
         )
+    if enforce and backend_type == "smolvm" and not policy["allowed"]:
+        return (
+            'mode = "enforce" on smolvm requires at least one allowed host; '
+            "the native hostname allowlist cannot express deny-all (an empty "
+            "list would leave the target unrestricted)",
+            [],
+        )
     warns = []
     if not enforce and (
         (backend_type == "podman" and container_network == "host") or podman_socket
@@ -669,10 +887,12 @@ def contradictory_options(policy, container_network, podman_socket, backend_type
     return None, warns
 
 
-def gateway_status(project_dir, policy, backend_type, warn=None):
+def gateway_status(
+    project_dir, policy, backend_type, warn=None, container_network=None
+):
     """Return the state dict printed by ``cauldron egress status``."""
     spec = render_state(project_dir, policy, backend_type, warn)
-    settings = target_settings(spec, backend_type)
+    settings = target_settings(spec, backend_type, container_network)
     applied = applied_hash(spec)
     return {
         "backend": backend_type,

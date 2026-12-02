@@ -987,15 +987,25 @@ def test_run_gateway_relabels_mounts_under_selinux(fake_podman, monkeypatch):
     assert args[args.index("-v") + 1] == "/s/logs:/var/log/squid:rw,Z"
 
 
-def test_probe_egress_reports_reach_as_leak(fake_podman):
-    assert podman.probe_egress("net", "img", "http://1.1.1.1/") is True
+def test_probe_egress_classifies_exit_codes(fake_podman):
+    assert podman.probe_egress("net", "img", "http://1.1.1.1/") == "leak"
     args = fake_podman.calls()[0]
     assert args[:4] == ["run", "--rm", "--network", "net"]
     assert "curl" in args
     assert args[-1] == "http://1.1.1.1/"
 
-    fake_podman.respond(["run"], returncode=28)
-    assert podman.probe_egress("net", "img", "http://1.1.1.1/") is False
+    # Each rule is consumed once (times=1) so the codes are exercised in order.
+    fake_podman.respond(["run"], returncode=7, times=1)
+    assert podman.probe_egress("net", "img", "http://1.1.1.1/") == "blocked"
+
+    fake_podman.respond(["run"], returncode=28, times=1)
+    assert podman.probe_egress("net", "img", "http://1.1.1.1/") == "blocked"
+
+    fake_podman.respond(["run"], returncode=125, times=1)
+    assert podman.probe_egress("net", "img", "http://1.1.1.1/") == "error"
+
+    fake_podman.respond(["run"], returncode=52, times=1)
+    assert podman.probe_egress("net", "img", "http://1.1.1.1/") == "error"
 
 
 def test_run_container_networks_override_and_dns(fake_podman):

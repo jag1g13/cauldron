@@ -92,7 +92,7 @@ class StubPodman:
 
     def probe_egress(self, network, image, url):
         self._note("probe_egress", network=network, url=url)
-        return self.leak
+        return "leak" if self.leak else "blocked"
 
     def names(self):
         return [name for name, _ in self.calls]
@@ -200,6 +200,24 @@ class TestRenderers:
         assert f"cert={egress.GATEWAY_CA_MOUNT}/ca.crt" in text
         assert "ssl_bump bump allowed_readonly" in text
         assert "sslcrtd_program" in text
+
+    def test_squid_conf_readonly_only_omits_open_splice(self):
+        # An open-only splice rule would reference a never-defined ACL and
+        # make Squid reject an otherwise-valid readonly-only config.
+        policy = make_policy(allowed={"docs.example.com": "readonly"})
+        text = egress.render_squid_conf(policy, ["9.9.9.9"], True)
+        assert "ssl_bump splice allowed_open" not in text
+        assert "ssl_bump bump allowed_readonly" in text
+        assert "ssl_bump splice all" in text
+
+    def test_squid_conf_interception_open_and_readonly(self):
+        policy = make_policy(
+            allowed={"example.com": "open", "docs.example.com": "readonly"}
+        )
+        text = egress.render_squid_conf(policy, ["9.9.9.9"], True)
+        assert "ssl_bump splice allowed_open" in text
+        assert "ssl_bump bump allowed_readonly" in text
+        assert "ssl_bump splice all" in text
 
     def test_squid_conf_header_footer_and_constants(self):
         text = egress.render_squid_conf(
@@ -436,6 +454,26 @@ class TestTargetSettings:
         assert settings["networks"] == ["podman", spec["network"]]
         assert settings["dns"] == [spec["subnet"]["container_ip"]]
 
+    def test_podman_steer_preserves_configured_network(self, tmp_path, state_dir):
+        # A configured [container] network must stay the outbound attachment
+        # (primary) with the egress network added, not be replaced by default.
+        spec = self.spec(tmp_path, make_policy())
+        settings = egress.target_settings(spec, "podman", container_network="devnet")
+        assert settings["networks"] == ["devnet", spec["network"]]
+
+    def test_podman_steer_host_network_left_untouched(self, tmp_path, state_dir):
+        # host networking cannot carry the private attachment; leave the
+        # configured network to run_container (steering bypassed, warned).
+        spec = self.spec(tmp_path, make_policy())
+        settings = egress.target_settings(spec, "podman", container_network="host")
+        assert settings["networks"] is None
+
+    def test_podman_trust_mount_shared_relabel(self, tmp_path, state_dir):
+        spec = self.spec(tmp_path, make_policy())
+        mounts = egress.target_settings(spec, "podman")["mounts"]
+        trust = [m for m in mounts if m["target"] == egress.TARGET_TRUST_MOUNT]
+        assert trust and trust[0]["options"] == "ro,z"
+
     def test_podman_enforce_private_only(self, tmp_path, state_dir):
         spec = self.spec(tmp_path, make_policy(mode="enforce"))
         settings = egress.target_settings(spec, "podman")
@@ -448,8 +486,11 @@ class TestTargetSettings:
         assert env["http_proxy"] == gateway
         assert env["HTTPS_PROXY"] == gateway
         assert env["no_proxy"] == egress.NO_PROXY_VALUE
-        assert env["SSL_CERT_FILE"] == f"{egress.TARGET_TRUST_MOUNT}/ca-bundle.crt"
+        # Only the additive Node variable is set: a host-derived store would
+        # replace the image's own roots if the replacing env vars were injected.
         assert env["NODE_EXTRA_CA_CERTS"] == f"{egress.TARGET_TRUST_MOUNT}/ca.crt"
+        for key in ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"):
+            assert key not in env
 
     def test_inject_env_false_skips_env(self, tmp_path, state_dir):
         spec = self.spec(tmp_path, make_policy(inject_env=False))
@@ -517,6 +558,29 @@ class TestContradictoryOptions:
         assert message is None
         assert warns == []
 
+    def test_smolvm_enforce_refuses_empty_allowlist(self):
+        message, _ = egress.contradictory_options(
+            make_policy(mode="enforce", allowed={}), None, False, "smolvm"
+        )
+        assert message and "deny-all" in message
+
+    def test_smolvm_enforce_allows_nonempty_allowlist(self):
+        message, _ = egress.contradictory_options(
+            make_policy(mode="enforce", allowed={"a.com": "open"}),
+            None,
+            False,
+            "smolvm",
+        )
+        assert message is None
+
+    def test_podman_enforce_allows_empty_allowlist(self):
+        # podman enforce with no allowed hosts is a valid deny-all (the gateway
+        # denies everything and the internal network isolates the target).
+        message, _ = egress.contradictory_options(
+            make_policy(mode="enforce", allowed={}), None, False, "podman"
+        )
+        assert message is None
+
 
 class TestStatus:
     def test_status_fields(self, tmp_path, state_dir, stub_podman, no_ca):
@@ -543,9 +607,9 @@ class TestStatus:
 
     def test_probe_delegates(self, tmp_path, state_dir, stub_podman, no_ca):
         spec = egress.render_state(project_dir(tmp_path), make_policy(), "podman")
-        assert egress.probe_raw_egress(spec) is False
+        assert egress.probe_raw_egress(spec) == "blocked"
         stub_podman.leak = True
-        assert egress.probe_raw_egress(spec) is True
+        assert egress.probe_raw_egress(spec) == "leak"
 
 
 class TestTrustBundle:
@@ -561,3 +625,113 @@ class TestTrustBundle:
         bundle = (directory / "ca-bundle.crt").read_bytes()
         assert bundle == b"SYSTEM\n" + b"\n" + b"MYCA\n"
         assert (directory / "ca.crt").read_bytes() == b"MYCA\n"
+
+
+class TestUpstreamDns:
+    def test_drops_loopback(self):
+        assert egress._drop_loopback(["127.0.0.53", "1.1.1.1", "::1"]) == ["1.1.1.1"]
+
+    def test_policy_loopback_falls_back(self, monkeypatch):
+        monkeypatch.setattr(egress, "_host_resolvers", lambda: ["9.9.9.9"])
+        assert egress.upstream_dns(make_policy(dns=["127.0.0.1"])) == ["9.9.9.9"]
+
+    def test_policy_routable_kept(self):
+        assert egress.upstream_dns(make_policy(dns=["1.0.0.1"])) == ["1.0.0.1"]
+
+
+class TestAllocation:
+    def test_seed_deterministic(self):
+        assert egress.resolve_allocation("ab" * 6) == egress.resolve_allocation(
+            "ab" * 6
+        )
+
+    def test_claim_avoids_collisions(self, state_dir, monkeypatch):
+        monkeypatch.setattr(egress, "_third_seed", lambda k: 5)
+        monkeypatch.setattr(egress, "_port_seed", lambda k: 41001)
+        assert egress.claim_allocation("aaaa") == (5, 41001)
+        assert egress.claim_allocation("bbbb") == (6, 41002)
+        # stable and re-readable across calls
+        assert egress.claim_allocation("bbbb") == (6, 41002)
+        assert egress.resolve_allocation("bbbb") == (6, 41002)
+
+    def test_unclaimed_resolve_avoids_claimed(self, state_dir, monkeypatch):
+        monkeypatch.setattr(egress, "_third_seed", lambda k: 5)
+        monkeypatch.setattr(egress, "_port_seed", lambda k: 41001)
+        egress.claim_allocation("aaaa")
+        assert egress.resolve_allocation("bbbb") == (6, 41002)
+
+
+class TestRestartDecision:
+    def test_no_restart_when_applied_matches(
+        self, tmp_path, state_dir, stub_podman, no_ca
+    ):
+        base = project_dir(tmp_path)
+        spec = egress.reconcile(base, make_policy(), "podman")
+        egress.start_gateway(spec)
+        assert egress.needs_restart(spec) is False
+
+    def test_restart_when_not_running(self, tmp_path, state_dir, stub_podman, no_ca):
+        base = project_dir(tmp_path)
+        spec = egress.reconcile(base, make_policy(), "podman")
+        egress.start_gateway(spec)
+        stub_podman.running = False
+        assert egress.needs_restart(spec) is True
+
+    def test_restart_on_stale_policy_after_check(
+        self, tmp_path, state_dir, stub_podman, no_ca
+    ):
+        # `check` rewrites the files for a new policy but does not restart; the
+        # next reconcile sees identical files yet must still restart because the
+        # applied (marker) hash no longer matches the desired hash.
+        base = project_dir(tmp_path)
+        spec = egress.reconcile(base, make_policy(), "podman")
+        egress.start_gateway(spec)
+        spec2 = egress.reconcile(
+            base, make_policy(allowed={"changed.com": "open"}), "podman"
+        )
+        assert spec2["changed"] is True  # files did change here too
+        assert egress.needs_restart(spec2) is True
+
+    def test_restart_after_ca_rotation(
+        self, tmp_path, state_dir, stub_podman, monkeypatch
+    ):
+        monkeypatch.setattr(egress, "refresh_trust", lambda: egress.trust_dir())
+
+        def fake_ensure_ca():
+            directory = egress.ca_dir()
+            directory.mkdir(parents=True, exist_ok=True)
+            if not (directory / "ca.crt").is_file():
+                (directory / "ca.crt").write_bytes(b"CA-ONE")
+                (directory / "ca.key").write_bytes(b"k")
+            return directory
+
+        monkeypatch.setattr(egress, "ensure_ca", fake_ensure_ca)
+        base = project_dir(tmp_path)
+        spec = egress.reconcile(base, make_policy(), "podman")
+        egress.start_gateway(spec)
+        assert egress.needs_restart(spec) is False
+        (egress.ca_dir() / "ca.crt").write_bytes(b"CA-TWO")
+        rotated = egress.reconcile(base, make_policy(), "podman")
+        assert rotated["hash"] != spec["hash"]
+        assert egress.needs_restart(rotated) is True
+
+
+class TestHashCoverage:
+    def test_hash_includes_ca_fingerprint(self, tmp_path, state_dir, no_ca):
+        base = project_dir(tmp_path)
+        ca = state_dir / "ca"
+        ca.mkdir(parents=True)
+        (ca / "ca.crt").write_bytes(b"OLD")
+        first = egress.render_state(base, make_policy(), "podman")["hash"]
+        (ca / "ca.crt").write_bytes(b"NEW")
+        second = egress.render_state(base, make_policy(), "podman")["hash"]
+        assert first != second
+
+    def test_hash_includes_launch_settings(self, tmp_path, state_dir, no_ca):
+        base = project_dir(tmp_path)
+        policy = make_policy()
+        podman_hash = egress.render_state(base, policy, "podman")["hash"]
+        # smolvm steer publishes a loopback port and is a different backend:
+        # same files, different launch settings, so a different desired hash.
+        smolvm_hash = egress.render_state(base, policy, "smolvm")["hash"]
+        assert podman_hash != smolvm_hash

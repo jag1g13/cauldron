@@ -62,8 +62,12 @@ With an active `[network]` policy, `check` reports the egress transport verdict:
 `steer` notes it is best-effort; `enforce` reports the backend's capability
 (smolvm's native allowlist, or Podman's internal-network isolation verified by
 a live raw-IP leak probe) and names the bypass when the policy contradicts
-`podman_socket` or `network = "host"`. The gateway image build and private
-network creation happen at `up`, not `check`.
+`podman_socket` or `network = "host"`. To make that Podman verdict, `check`
+renders the gateway config and **builds the gateway image** (installing its
+Squid/dnsmasq packages) before running the probe, so it can pull an image and
+install packages as a side effect; an inconclusive probe is reported as
+unavailable rather than enforced. The private network itself is still created
+at `up`, not `check`.
 
 ## `init`
 
