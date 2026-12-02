@@ -6,6 +6,7 @@ Argument-level behaviour is asserted through the recording fake (see
 tested directly.
 """
 
+import subprocess
 from unittest.mock import patch
 
 import pytest
@@ -926,3 +927,117 @@ def test_has_selinux_option_detects_labels():
     assert podman._has_selinux_option("ro,Z") is True
     assert podman._has_selinux_option("z") is True
     assert podman._has_selinux_option("ro") is False
+
+
+def test_network_create_disables_dns_and_passes_plan(fake_podman):
+    podman.network_create(
+        "cauldron-egress-x-net",
+        internal=True,
+        subnet="10.89.7.0/24",
+        gateway="10.89.7.1",
+        ip_range="10.89.7.32-10.89.7.63",
+    )
+    args = fake_podman.calls()[0]
+    assert args[:2] == ["network", "create"]
+    assert "--disable-dns" in args
+    index = args.index("--internal")
+    assert index < args.index("--subnet")
+    assert args[args.index("--subnet") + 1] == "10.89.7.0/24"
+    assert args[args.index("--gateway") + 1] == "10.89.7.1"
+    assert args[args.index("--ip-range") + 1] == "10.89.7.32-10.89.7.63"
+    assert args[-1] == "cauldron-egress-x-net"
+
+
+def test_run_gateway_orders_networks_and_mounts(fake_podman, monkeypatch):
+    monkeypatch.setattr(podman, "_selinux_enabled", lambda: False)
+    podman.run_gateway(
+        name="cauldron-egress-x",
+        image="cauldron-egress:abc",
+        networks=["podman", "cauldron-egress-x-net:ip=10.89.7.2"],
+        mounts=[
+            {
+                "source": "/s/squid.conf",
+                "target": "/etc/squid/squid.conf",
+                "options": "ro",
+            }
+        ],
+        dns=["9.9.9.9", "8.8.8.8"],
+        publish="127.0.0.1:41234:3128",
+    )
+    args = fake_podman.calls()[0]
+    assert args[:3] == ["run", "-d", "--name"]
+    nets = [args[i + 1] for i, a in enumerate(args) if a == "--network"]
+    assert nets == ["podman", "cauldron-egress-x-net:ip=10.89.7.2"]
+    assert args[args.index("-p") + 1] == "127.0.0.1:41234:3128"
+    assert args[args.index("-v") + 1] == "/s/squid.conf:/etc/squid/squid.conf:ro"
+    dnss = [args[i + 1] for i, a in enumerate(args) if a == "--dns"]
+    assert dnss == ["9.9.9.9", "8.8.8.8"]
+    assert args[-1] == "cauldron-egress:abc"
+
+
+def test_run_gateway_relabels_mounts_under_selinux(fake_podman, monkeypatch):
+    monkeypatch.setattr(podman, "_selinux_enabled", lambda: True)
+    podman.run_gateway(
+        name="cauldron-egress-x",
+        image="cauldron-egress:abc",
+        networks=["podman"],
+        mounts=[{"source": "/s/logs", "target": "/var/log/squid", "options": "rw"}],
+    )
+    args = fake_podman.calls()[0]
+    assert args[args.index("-v") + 1] == "/s/logs:/var/log/squid:rw,Z"
+
+
+def test_probe_egress_classifies_exit_codes(fake_podman):
+    assert podman.probe_egress("net", "img", "http://1.1.1.1/") == "leak"
+    args = fake_podman.calls()[0]
+    assert args[:4] == ["run", "--rm", "--network", "net"]
+    assert "curl" in args
+    assert args[-1] == "http://1.1.1.1/"
+
+    # Each rule is consumed once (times=1) so the codes are exercised in order.
+    fake_podman.respond(["run"], returncode=7, times=1)
+    assert podman.probe_egress("net", "img", "http://1.1.1.1/") == "blocked"
+
+    fake_podman.respond(["run"], returncode=28, times=1)
+    assert podman.probe_egress("net", "img", "http://1.1.1.1/") == "blocked"
+
+    fake_podman.respond(["run"], returncode=125, times=1)
+    assert podman.probe_egress("net", "img", "http://1.1.1.1/") == "error"
+
+    fake_podman.respond(["run"], returncode=52, times=1)
+    assert podman.probe_egress("net", "img", "http://1.1.1.1/") == "error"
+
+
+def test_run_container_networks_override_and_dns(fake_podman):
+    podman.run_container(
+        name="cauldron-foo",
+        image="cauldron-foo:latest",
+        workdir="/p",
+        project_dir="/p",
+        uid="1000",
+        gid="1000",
+        network="host",
+        networks=["podman", "cauldron-egress-x-net"],
+        dns=["10.89.7.2"],
+    )
+    args = fake_podman.calls()[0]
+    nets = [args[i + 1] for i, a in enumerate(args) if a == "--network"]
+    assert nets == ["podman", "cauldron-egress-x-net"]
+    assert args[args.index("--dns") + 1] == "10.89.7.2"
+
+
+def test_build_project_image_bakes_egress_ca(tmp_path):
+    ca = tmp_path / "ca.crt"
+    ca.write_text("CERT")
+    captured = {}
+
+    def capture_build(_tag, dockerfile, context, build_args=None, build_network=None):
+        captured["content"] = dockerfile.read_text()
+        captured["ca"] = (context / "egress-ca.crt").read_text()
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    with patch("cauldron.podman.build_image", side_effect=capture_build):
+        podman.build_project_image("cauldron-proj:latest", "1000", "1000", ca_cert=ca)
+    assert "COPY egress-ca.crt /etc/cauldron/egress-ca.crt" in captured["content"]
+    assert "update-ca-certificates" in captured["content"]
+    assert captured["ca"] == "CERT"

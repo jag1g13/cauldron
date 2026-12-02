@@ -224,6 +224,58 @@ SSH_AUTH_SOCK = "$SSH_AUTH_SOCK"
 
 When a mount target sits under `/run/user/<uid>` (the usual location of `$SSH_AUTH_SOCK`), Podman auto-creates the missing parent directories as root-owned when the container is created. That leaves the container user's `XDG_RUNTIME_DIR` unwritable, so anything writing a socket or pid file there fails with `EACCES`. Cauldron detects this on every start or exec and restores `/run/user/<uid>` to a user-owned `0700` directory. The repair is skipped when `/run/user/<uid>` itself or any ancestor of it is a mount point other than a container-local tmpfs (for example a bind or volume mount at `/run/user`), since chown/chmod through such a mount would change the host filesystem or fail on a read-only mount.
 
+### `[network]` — egress control
+
+Restrict which HTTP(S) endpoints the project environment may reach. An
+absent or empty `[network]` table means unrestricted (the default). The
+feature is specified in `docs/spec/features/FEAT05-egress-control.md`;
+this section documents the table itself.
+
+```toml
+[network]
+mode = "steer"                  # "steer" (default) | "enforce"
+dns = ["1.1.1.1", "8.8.8.8"]    # gateway's upstream resolvers; default: the host's
+inject_env = true               # inject proxy/DNS/CA settings into the target
+allowed = [
+  "registry.npmjs.org",               # bare string = "open"
+  { pypi.org = "open" },
+  { docs.example.ac.uk = "readonly" },
+  { ".gitlab.kcl.ac.uk" = "readonly" },  # leading dot: domain and subdomains
+]
+```
+
+- `mode` — `steer` injects the proxy/CA/DNS settings so cooperating tools
+  route through the gateway; it is best-effort and **not** a security
+  boundary. `enforce` additionally attaches the target to a private network
+  whose only route out is the gateway (Podman) or applies the backend's
+  native hostname allowlist (smolvm). `enforce` fails cleanly, before
+  creating anything, where the transport is unavailable.
+- `dns` — resolver addresses for the gateway's own upstream lookups;
+  entries must be address-shaped strings.
+- `inject_env` — when `false`, Cauldron still runs and reconciles the
+  gateway but injects nothing; the user wires proxy/DNS/CA settings into
+  the target themselves.
+- `allowed` — rules are bare domain strings (`open`) or single-key tables
+  mapping a domain to `open` or `readonly`. A leading dot matches the
+  domain and all subdomains; `*` globs are rejected. `readonly` additionally
+  filters methods (GET/HEAD only) inside intercepted TLS.
+
+#### Merge and validation
+
+Scalars merge by key (project wins). `allowed` merges by domain: a project
+rule overrides a global rule for the same domain with a warning, mirroring
+`known_hosts`. Bad values fail at config load naming the offending entry:
+unknown rule kinds or modes, non-boolean `inject_env`, malformed `dns`
+entries, `*` globs, and empty domains.
+
+#### Contradictory options
+
+`mode = "enforce"` together with `[container] podman_socket = true` (or
+`network = "host"` on the Podman backend) is refused at `up` — both bypass
+the gateway. Under `steer` they only warn. Builds are out of policy in
+either mode: image builds run on the user's builder with unrestricted
+network.
+
 ### `[env]` — environment variables
 
 Set environment variables inside the container.

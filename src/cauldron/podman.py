@@ -15,6 +15,8 @@ from cauldron.project import DEFAULT_CONTAINER_PREFIX
 BASE_IMAGE = "docker.io/library/debian:trixie-slim"
 CONTAINER_HOME = "/home/cauldron"
 PROJECT_LABEL = "cauldron.project_dir"
+DEFAULT_NETWORK = "podman"
+EGRESS_PROBE_TIMEOUT = 5
 PODMAN_CLIENT_PATH = "/usr/local/bin/cauldron-podman"
 PODMAN_ALIAS_PATH = "/usr/local/bin/podman"
 
@@ -191,7 +193,14 @@ def build_image(tag, dockerfile, context, build_args=None, build_network=None):
 
 
 def build_project_image(
-    tag, uid, gid, base_image=None, scripts=None, project_dir=None, build_network=None
+    tag,
+    uid,
+    gid,
+    base_image=None,
+    scripts=None,
+    project_dir=None,
+    build_network=None,
+    ca_cert=None,
 ):
     """Build the final project image with the host user configured.
 
@@ -205,6 +214,7 @@ def build_project_image(
     as the final build step as the ``cauldron`` user. If an ``entrypoint`` hook
     is present, the image entrypoint is set to run it. ``build_network`` is an
     optional value for Podman's ``--network`` flag (for example ``host``).
+    ``ca_cert`` bakes the egress CA certificate into the image.
 
     Returns the ``subprocess.CompletedProcess``; check ``result.returncode``.
     """
@@ -213,7 +223,7 @@ def build_project_image(
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir = pathlib.Path(tmpdir)
         build_args = imagebuild.materialize_project_build(
-            tmpdir, uid, gid, base, scripts, project_dir
+            tmpdir, uid, gid, base, scripts, project_dir, ca_cert=ca_cert
         )
         return build_image(
             tag,
@@ -284,6 +294,8 @@ def run_container(
     entrypoint=False,
     nested=False,
     network=None,
+    networks=None,
+    dns=None,
 ):
     """Create and start a detached container with the standard mounts.
 
@@ -303,6 +315,10 @@ def run_container(
     ``network`` is an optional value for Podman's ``--network`` flag (for
     example ``host``). Note that Podman discards ``ports`` in host network
     mode, warning as it starts the container.
+    ``networks`` is a list of ``--network`` values (egress control attaches the
+    default plus the private egress network; the first is primary); it
+    replaces ``network`` when given. ``dns`` is a list of resolver addresses
+    passed as repeated ``--dns`` flags.
     ``nested`` is smolvm-specific and ignored.
 
     When ``entrypoint`` is True, the image's configured entrypoint is used and
@@ -333,8 +349,14 @@ def run_container(
 
     args.extend(["-e", f"HOME={CONTAINER_HOME}"])
 
-    if network:
+    if networks:
+        for attached in networks:
+            args.extend(["--network", attached])
+    elif network:
         args.extend(["--network", network])
+
+    for server in dns or []:
+        args.extend(["--dns", server])
 
     podman_socket_url = None
     if podman_socket and podman_client:
@@ -532,6 +554,108 @@ def remove_container(name, force=False):
         args.append("-f")
     args.append(name)
     return _run(args).returncode == 0
+
+
+def network_exists(network):
+    """Return True if the Podman network exists."""
+    return _run(["network", "exists", network]).returncode == 0
+
+
+def purge_tree(path):
+    """Remove a directory tree that container processes may have owned.
+
+    Gateway logs are written by the container's ``proxy`` user, which maps to
+    a subuid the host user cannot unlink; ``podman unshare`` maps the
+    namespace so the removal succeeds. Falls back to a plain removal.
+    """
+    if _run(["unshare", "rm", "-rf", str(path)]).returncode == 0:
+        return True
+    import shutil
+
+    shutil.rmtree(path, ignore_errors=True)
+    return not pathlib.Path(path).exists()
+
+
+def network_create(network, internal=False, subnet=None, gateway=None, ip_range=None):
+    """Create a Podman network for egress control.
+
+    ``--disable-dns`` is always passed: netavark's Aardvark would otherwise
+    override the container-level ``--dns`` Cauldron points at the egress
+    gateway (spike S1).
+    """
+    args = ["network", "create", "--disable-dns"]
+    if internal:
+        args.append("--internal")
+    if subnet:
+        args.extend(["--subnet", subnet])
+    if gateway:
+        args.extend(["--gateway", gateway])
+    if ip_range:
+        args.extend(["--ip-range", ip_range])
+    args.append(network)
+    return _run(args)
+
+
+def network_remove(network):
+    """Remove a Podman network. Returns True on success."""
+    return _run(["network", "rm", network]).returncode == 0
+
+
+def run_gateway(name, image, networks, mounts=None, dns=None, publish=None):
+    """Create and start a detached egress gateway container.
+
+    The first entry of ``networks`` is primary and owns the default route
+    (spike S1), so callers list the outbound network first and the private
+    egress network (optionally with ``:ip=``) second. Mounts are
+    Cauldron-owned state files, relabelled ``:Z`` when SELinux is enabled.
+    """
+    args = ["run", "-d", "--name", name]
+    for network in networks:
+        args.extend(["--network", network])
+    if publish:
+        args.extend(["-p", publish])
+
+    selinux = _selinux_enabled()
+    for mount in mounts or []:
+        options = mount.get("options", "")
+        if selinux and "z" not in options.split(","):
+            options = f"{options},Z" if options else "Z"
+        spec = f"{mount['source']}:{mount['target']}"
+        if options:
+            spec = f"{spec}:{options}"
+        args.extend(["-v", spec])
+
+    for server in dns or []:
+        args.extend(["--dns", server])
+
+    args.append(image)
+    return _run(args)
+
+
+def probe_egress(network, image, url):
+    """Probe raw egress from a network; return "leak", "blocked" or "error".
+
+    The throwaway container dials a literal address so the probe does not
+    depend on DNS; the container runs curl directly (the gateway image's
+    entrypoint is overridden). The result is classified from curl's exit code
+    so an inconclusive probe is never mistaken for proof of isolation:
+
+    - ``0``  -> curl reached the target: raw egress leaks (a "leak").
+    - ``7``  -> could not connect; ``28`` -> connect timeout: the connection
+      was blocked, which is what enforce mode requires (a "blocked").
+    - anything else -> the probe did not demonstrate anything: a launch error
+      (125/126/127) or a post-connect failure we cannot classify as blocked.
+      Callers must treat this as an enforcement failure ("error").
+    """
+    args = ["run", "--rm", "--network", network, "--entrypoint", "curl", image]
+    args.extend(["-sS", "--connect-timeout", str(EGRESS_PROBE_TIMEOUT)])
+    args.extend(["--max-time", str(EGRESS_PROBE_TIMEOUT + 5), url])
+    returncode = _run(args, quiet=True).returncode
+    if returncode == 0:
+        return "leak"
+    if returncode in (7, 28):
+        return "blocked"
+    return "error"
 
 
 def list_containers(all_containers=False):

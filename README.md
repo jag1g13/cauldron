@@ -9,7 +9,8 @@ Cauldron is a developer-friendly command-line tool for creating containerised de
 - Custom Dockerfiles layered on top of the configured base image via the `CAULDRON_BASE` build argument.
 - Environment variable customisation via `~/.config/cauldron/cauldron.toml` or `.cauldron/cauldron.toml`.
 - Additional mounts, port forwards, and known-hosts entries declared in the config file.
-- Commands for checking dependencies, initialising projects, starting/restarting, stopping, removing, listing, executing into, and opening VSCode via Remote-SSH in containers.
+- Optional HTTP(S) egress control: a per-project filtering gateway (Squid + fake-IP DNS) with a host CA for TLS interception of `readonly` domains.
+- Commands for checking dependencies, initialising projects, starting/restarting, stopping, removing, listing, executing into, and opening VSCode via Remote-SSH in containers, plus an `egress` group for gateway status, logs, reload, and CA rotation.
 
 ## Quick start
 
@@ -199,6 +200,22 @@ network = "host"
 ```
 
 In host networking mode published ports (`ports`) are discarded, with a warning from the runtime as the container starts.
+
+### Egress control
+
+An optional `[network]` table restricts which HTTP(S) endpoints the environment may reach, through a per-project gateway container (Squid proxy + fake-IP DNS) that Cauldron builds, configures, and runs:
+
+```toml
+[network]
+mode = "steer"                   # "steer" (default) | "enforce"
+allowed = [
+  "registry.npmjs.org",                # open: everything through
+  { docs.example.ac.uk = "readonly" }, # GET/HEAD only, via TLS interception
+  { ".gitlab.kcl.ac.uk" = "readonly" },# leading dot: domain + subdomains
+]
+```
+
+`steer` injects the proxy, resolver, and CA settings into the target (cooperating tools are filtered; it is not a security boundary). `enforce` adds a network boundary where the backend supports one — Podman via an internal private network verified by a live leak probe, smolvm via its native hostname allowlist — and fails cleanly with the steer fallback named where it cannot. `readonly` domains are intercepted with a host-wide CA (certificate baked into freshly built images; `cauldron up --build` once after enabling a policy). `cauldron egress status`/`logs`/`reload`/`rotate-ca` cover the rest; see `docs/spec/features/FEAT05-egress-control.md` for semantics and limits.
 
 ### Devices
 
