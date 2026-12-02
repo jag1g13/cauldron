@@ -24,8 +24,12 @@ smolvm is installed into the project image via `post_build.sh`
   the container's user namespace, on this stack supplementary groups are
   dropped, and subordinate ranges do not cover it.
 - A plain bind mount of a device node behaves identically to `--device`
-  ownership-wise — what matters is the inode's ACL/"other" bits, not how
-  the node arrives in the container.
+  ownership-wise — what matters is the inode's ACL/"other" bits, not how the
+  node arrives in the container.
+- The same rule applies one level down: with `[backend.smolvm] nested =
+  true` the **guest's** `/dev/kvm` is root-owned, and Cauldron now grants the
+  workload user access after every machine start (root `machine exec`
+  `setfacl`, `chmod 666` fallback), since lifecycle hooks run unprivileged.
 
 ## The uaccess wipe (DGX Spark host)
 

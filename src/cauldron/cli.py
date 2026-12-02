@@ -8,6 +8,7 @@ from cauldron import (
     backend,
     config,
     devcontainers,
+    flexbuild,
     flexmounts,
     podman_remote,
     project,
@@ -84,7 +85,60 @@ def check():
             click.echo("unavailable")
             click.echo(f"warning: {exc}")
 
+    _check_fuse_prerequisites(cfg, rt)
+
     click.echo("All checks passed.")
+
+
+def _fuse_in_use(cfg, container):
+    """True when the project uses (or defaults to) the fuse transport."""
+    if container is None:
+        return False
+    if config.flex_transport(cfg) == "fuse" and config.flex_mounts(cfg):
+        return True
+    try:
+        return any(e.get("via") == "fuse" for e in flexmounts.load_manifest(container))
+    except ValueError:
+        return False
+
+
+def _check_fuse_prerequisites(cfg, rt):
+    """Verify host and target prerequisites for the fuse transport.
+
+    Only runs when the project actually uses (or defaults to) fuse mounts.
+    """
+    try:
+        container = project.container_name()
+    except Exception:
+        return
+    if not _fuse_in_use(cfg, container):
+        return
+
+    click.echo("Checking flex agent binaries (Go toolchain)... ", nl=False)
+    try:
+        flexbuild.ensure_binaries()
+        click.echo("ok")
+    except flexbuild.FlexBuildError as exc:
+        click.echo("failed")
+        raise click.ClickException(str(exc)) from exc
+
+    if rt.container_running(container):
+        click.echo("Checking target /dev/fuse... ", nl=False)
+        if rt.exec_check(container, ["test", "-e", "/dev/fuse"]):
+            click.echo("ok")
+        else:
+            click.echo("failed")
+            raise click.ClickException(
+                "the fuse transport needs /dev/fuse in the target; enable it "
+                "(podman passes --device /dev/fuse; smolvm guests have it in "
+                "the kernel — verify the image is not stripping it)"
+            )
+        if not rt.exec_check(container, ["sh", "-c", "command -v fusermount3"]):
+            click.echo(
+                "warning: fusermount3 not found in the target; the injected "
+                "client mounts directly as root, so this only matters if the "
+                "direct mount ever fails"
+            )
 
 
 @cli.command()
@@ -321,14 +375,20 @@ def _setup_flex_mounts(container, cfg):
 
     flexmounts.ensure_layout(container)
     if flexmounts.flex_reapply_at(rt) == "pre-start":
-        flexmounts.reapply(container, warn=_flex_warn)
+        flexmounts.reapply(container, warn=_flex_warn, phase="pre-start")
     return rt
 
 
 def _flex_post_start(container, rt):
-    """Dispatch the post-start reapply for a container just started."""
-    if rt is not None and flexmounts.flex_reapply_at(rt) == "post-start":
-        flexmounts.reapply(container, warn=_flex_warn)
+    """Dispatch post-start reapply for a container just started.
+
+    Native binds land at the backend's advertised phase (handled in the
+    pre-start dispatch above for pre-start backends); fuse mounts are always
+    re-established here, because the in-guest FUSE client needs a running
+    target and is torn down by a restart.
+    """
+    if rt is not None:
+        flexmounts.reapply(container, warn=_flex_warn, phase="post-start")
 
 
 def _flex_refuse_if_unsupported():
@@ -387,7 +447,9 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
                 # Fall through to build and recreate the container.
             else:
                 click.echo(f"Restarting container {container}...")
-                result = backend.active().restart_container(container)
+                result = backend.active().restart_container(
+                    container, nested=config.backend_smolvm_nested(cfg)
+                )
                 if result.returncode != 0:
                     raise click.ClickException(
                         f"Failed to restart container {container}."
@@ -410,7 +472,9 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
                 _ensure_runtime_dir(container, uid, gid)
                 return
             click.echo(f"Starting existing container {container}...")
-            result = backend.active().start_container(container)
+            result = backend.active().start_container(
+                container, nested=config.backend_smolvm_nested(cfg)
+            )
             if result.returncode != 0:
                 raise click.ClickException(
                     f"Failed to start container {container}."
@@ -524,6 +588,22 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
         root_mounts = getattr(flex_rt, "flex_root_mounts", None)
         if root_mounts is not None:
             mounts = root_mounts(container) + mounts
+        # Fuse transport prerequisites (FEAT04 part 2): creation-time wiring
+        # is unconditional whenever flex mounts are enabled, so switching
+        # a mount to --via fuse never requires recreating the target.
+        fuse_mounts_fn = getattr(flex_rt, "flex_fuse_mounts", None)
+        if fuse_mounts_fn is not None:
+            mounts = fuse_mounts_fn(container) + mounts
+        fuse_devices_fn = getattr(flex_rt, "flex_fuse_devices", None)
+        if fuse_devices_fn is not None:
+            devices = list(config.container_devices(cfg)) + fuse_devices_fn()
+        else:
+            devices = config.container_devices(cfg)
+        fuse_caps_fn = getattr(flex_rt, "flex_fuse_capabilities", None)
+        cap_add = fuse_caps_fn() if fuse_caps_fn is not None else None
+    else:
+        devices = config.container_devices(cfg)
+        cap_add = None
     # The env is always the requested project's own config. When nested, its
     # host-resource values (e.g. $SSH_AUTH_SOCK) already resolve to the real
     # host paths inherited from the parent, and the target image's defaults
@@ -540,7 +620,8 @@ def _start_project_container(container, build=False, no_build=False, restart=Fal
         mounts=mounts,
         ports=config.container_ports(cfg),
         known_hosts=config.container_known_hosts(cfg),
-        devices=config.container_devices(cfg),
+        devices=devices,
+        cap_add=cap_add,
         podman_socket=socket_path,
         podman_client=client_path,
         entrypoint=has_entrypoint,
@@ -600,6 +681,9 @@ def stop(name):
     if not backend.active().stop_container(container):
         raise click.ClickException(f"Failed to stop container {container}.")
 
+    from cauldron import flexfuse
+
+    flexfuse.stop_agent(container)
     click.echo(f"Container {container} stopped.")
 
 
@@ -633,9 +717,17 @@ def rm(name, force):
 @cli.command()
 @click.argument("source")
 @click.option("--read-only", is_flag=True, help="Mount under the read-only flex root.")
+@click.option(
+    "--via",
+    type=click.Choice(["native", "fuse"]),
+    default=None,
+    help="Transport override (default: [container] flex_transport). "
+    "'fuse' routes the export through the host 9P agent and the in-target "
+    "FUSE mount; it is required for single-file sources.",
+)
 @click.option("--name", help="Container name (default: cauldron-<project-dir-name>).")
-def mount(source, read_only, name):
-    """Export a host directory into the project's flex mount roots.
+def mount(source, read_only, name, via):
+    """Export a host directory (or file, with --via fuse) into the flex roots.
 
     The directory appears at /home/cauldron/mounts/rw/<name> (or ro/ with
     --read-only) inside the target. With a running target the export is
@@ -650,10 +742,16 @@ def mount(source, read_only, name):
             "Flex mounts are not enabled; set [container] flex_mounts = true."
         )
     _flex_refuse_if_unsupported()
+    if via is None:
+        via = config.flex_transport(cfg)
 
     try:
-        entry, outcome = flexmounts.add_mount(container, source, read_only=read_only)
+        entry, outcome = flexmounts.add_mount(
+            container, source, read_only=read_only, via=via
+        )
     except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    except flexbuild.FlexBuildError as exc:
         raise click.ClickException(str(exc)) from exc
 
     target = flexmounts.entry_target(entry["name"], entry["read_only"])
@@ -719,12 +817,13 @@ def mounts(name):
         mode = "ro" if entry["read_only"] else "rw"
         status = "active" if entry["active"] else "inactive"
         reason = "" if entry["active"] else entry.get("reason", "")
+        via = "" if entry.get("via", "native") == "native" else f" [{entry['via']}]"
         click.echo(
             f"{entry['name']:<{name_width}}  "
             f"{mode:<2}  "
             f"{status:<8}  "
             f"{entry['source']:<{source_width}}  "
-            f"{reason}"
+            f"{reason}{via}"
         )
 
 

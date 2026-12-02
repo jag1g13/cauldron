@@ -284,6 +284,7 @@ def run_container(
     entrypoint=False,
     nested=False,
     network=None,
+    cap_add=None,
 ):
     """Create and start a detached container with the standard mounts.
 
@@ -367,6 +368,9 @@ def run_container(
     for device in devices or []:
         args.extend(["--device", device])
 
+    for cap in cap_add or []:
+        args.extend(["--cap-add", cap])
+
     for entry in known_hosts or []:
         args.extend(["--add-host", entry])
 
@@ -388,13 +392,19 @@ def run_container(
     return _run(args)
 
 
-def start_container(name):
-    """Start a stopped container. Returns the podman ``CompletedProcess``."""
+def start_container(name, nested=False):
+    """Start a stopped container. Returns the podman ``CompletedProcess``.
+
+    ``nested`` is accepted for backend-interface parity and ignored.
+    """
     return _run(["start", name])
 
 
-def restart_container(name):
-    """Restart a container. Returns the podman ``CompletedProcess``."""
+def restart_container(name, nested=False):
+    """Restart a container. Returns the podman ``CompletedProcess``.
+
+    ``nested`` is accepted for backend-interface parity and ignored.
+    """
     return _run(["restart", name])
 
 
@@ -817,6 +827,142 @@ def flex_mount_cleanup(container, entries):
         destination = _flex_destination(container, entry["name"], entry["read_only"])
         if destination.exists() and os.path.ismount(destination):
             _run_host(flex_umount_argv(destination))
+
+
+# --------------------------------------------------------------------------
+# Fuse transport (FEAT04 part 2): guest-side hooks called by cauldron.flexfuse
+# --------------------------------------------------------------------------
+
+
+def flex_fuse_mounts(container):
+    """Creation-time mounts for the fuse transport.
+
+    Only the two subtrees the in-guest client actually needs are exposed, and
+    read-only: the agent socket directory and the injected client binary
+    directory. The whole flex directory is deliberately NOT bound — it also
+    holds ``mounts.toml`` (the manifest the agent serves); a writable bind
+    would let the workload user rewrite the manifest and make the agent export
+    arbitrary host paths (or flip a read-only export to writable). Binding the
+    agent *directory* (not the socket file) still keeps socket rotation visible
+    to the container (S4). The native rw/ro roots are bound separately by
+    :func:`flex_root_mounts`, so nothing else leaks through here.
+    """
+    from cauldron import flexfuse
+
+    flexmounts.ensure_layout(container)
+    flexfuse.ensure_layout(container)
+    return [
+        {
+            "source": str(flexfuse.agent_dir(container)),
+            "target": f"{flexfuse.AGENT_BIND}/agent",
+            "options": "ro",
+        },
+        {
+            "source": str(flexfuse.client_dir(container)),
+            "target": f"{flexfuse.AGENT_BIND}/bin",
+            "options": "ro",
+        },
+    ]
+
+
+def flex_fuse_devices():
+    """/dev/fuse for in-container FUSE mounts (S5)."""
+    from cauldron import flexfuse
+
+    return [flexfuse.FUSE_DEVICE]
+
+
+def flex_fuse_capabilities():
+    """CAP_SYS_ADMIN so the root in-guest client can mount directly (S5)."""
+    return ["sys_admin"]
+
+
+def _fuse_guest_socket():
+    from cauldron import flexfuse
+
+    return f"{flexfuse.AGENT_BIND}/agent/agent.sock"
+
+
+def _fuse_mounted(container):
+    from cauldron import flexfuse
+
+    return (
+        exec_capture(
+            container,
+            ["grep", "-q", f"{flexfuse.FUSE_MNT} ", "/proc/mounts"],
+            user="0",
+        )
+        is not None
+    )
+
+
+def _fuse_start_client(container):
+    from cauldron import flexfuse
+
+    script = (
+        f"mkdir -p {flexfuse.FUSE_MNT} && "
+        f"setsid {flexfuse.CLIENT_PATH} -server unix://{_fuse_guest_socket()} "
+        f"-mount {flexfuse.FUSE_MNT} -log /tmp/cauldron-9pfuse.log "
+        f">/tmp/cauldron-9pfuse.out 2>&1 < /dev/null &"
+    )
+    if exec_capture(container, ["sh", "-c", script], user="0") is None:
+        raise RuntimeError(
+            f"Failed to start the flex FUSE client in {container}; check "
+            "/tmp/cauldron-9pfuse.out inside the container"
+        )
+
+
+def _fuse_symlink(container, entry, add):
+    from cauldron import flexfuse
+
+    mode = "ro" if entry["read_only"] else "rw"
+    link = flexmounts.root_dir(container, entry["read_only"]) / entry["name"]
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    if add:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(f"{flexfuse.FUSE_MNT}/{mode}/{entry['name']}")
+
+
+def flex_fuse_entry_added(container, entry):
+    """Create the export's symlink (visible through the host-dir bind) and
+    start the in-container FUSE mount if it is not up."""
+    _fuse_symlink(container, entry, add=True)
+    if not _fuse_mounted(container):
+        _fuse_start_client(container)
+
+
+def flex_fuse_entry_removed(container, entry):
+    """Drop the export's symlink."""
+    _fuse_symlink(container, entry, add=False)
+
+
+def flex_fuse_mount_active(container, entry):
+    """The single FUSE mount carries every fuse export."""
+    return _fuse_mounted(container)
+
+
+def flex_fuse_reset(container):
+    """Unmount the (possibly stale) in-guest FUSE mount.
+
+    Called by :func:`cauldron.flexfuse.ensure_ready` after the host agent is
+    (re)started: a client left attached to the previous, dead agent still shows
+    in ``/proc/mounts`` yet fails every operation, so it must be torn down
+    before a fresh client is launched. Best-effort; the caller ignores errors.
+    """
+    from cauldron import flexfuse
+
+    exec_capture(
+        container,
+        [
+            "sh",
+            "-c",
+            f"fusermount3 -u {flexfuse.FUSE_MNT} 2>/dev/null || "
+            f"fusermount -u {flexfuse.FUSE_MNT} 2>/dev/null || "
+            f"umount {flexfuse.FUSE_MNT} 2>/dev/null || true",
+        ],
+        user="0",
+    )
 
 
 # --------------------------------------------------------------------------

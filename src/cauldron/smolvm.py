@@ -527,13 +527,15 @@ def run_container(
     entrypoint=False,
     nested=False,
     network=None,
+    cap_add=None,
 ):
     """Create and start a named machine from the built image tar.
 
     ``image`` is the project image tag; it is resolved to its docker-save tar.
-    ``devices``, ``network``, ``podman_socket`` and ``podman_client`` are
-    Podman-specific and ignored. ``nested`` passes smolvm's ``--nested`` so
-    the guest can run its own VMs on its own /dev/kvm. Configured mounts are
+    ``devices``, ``network``, ``cap_add``, ``podman_socket`` and
+    ``podman_client`` are Podman-specific and ignored. ``nested`` passes smolvm's ``--nested`` so
+    the guest can run its own VMs on its own /dev/kvm, and after the start
+    grants the workload user access to the guest's /dev/kvm. Configured mounts are
     classified by their source path: Unix sockets go through
     ``--mount-socket``, directories through virtiofs ``-v`` (honouring
     ``ro``), and anything else (plain files, missing paths) is skipped with
@@ -606,15 +608,52 @@ def run_container(
         # recreate; remove the orphan so the next attempt starts clean.
         remove_container(name, force=True)
         return result
+    _grant_guest_kvm(name, nested)
     return result
 
 
-def start_container(name):
+def _grant_guest_kvm(name, nested):
+    """Give the workload user access to the machine's ``/dev/kvm``.
+
+    A nested machine's guest ``/dev/kvm`` is root-owned, so the unprivileged
+    workload user cannot run smolvm inside the guest until it is granted
+    access. Run once per boot as root after the machine starts; lifecycle
+    hooks run as the workload user and cannot do this themselves.
+    """
+    if not nested:
+        return
+    if not exec_check(name, ["test", "-e", KVM_DEVICE], user="0"):
+        # A nested-capable host should always expose it; absence is not an
+        # error for the machine itself, only for nested workloads.
+        warnings.warn(
+            f"Nested machine {name} has no {KVM_DEVICE} in the guest; "
+            "nested workloads will not be able to start VMs."
+        )
+        return
+    if exec_check(name, ["which", "setfacl"], user="0"):
+        grant = ["setfacl", "-m", f"u:{os.getuid()}:rw", KVM_DEVICE]
+    else:
+        # Images without the acl toolset fall back to open permissions; the
+        # machine's boundary is the VM, not the node mode.
+        grant = ["chmod", "666", KVM_DEVICE]
+    if not exec_check(name, grant, user="0"):
+        warnings.warn(
+            f"Could not grant the workload user access to {KVM_DEVICE} "
+            f"in machine {name}; nested workloads need it, e.g. "
+            f"`smolvm machine exec --name {name} --user 0 -- "
+            f"{shlex.join(grant)}`."
+        )
+
+
+def start_container(name, nested=False):
     """Start a stopped machine. Returns the ``CompletedProcess``."""
-    return _smolvm(["machine", "start", "--name", name])
+    result = _smolvm(["machine", "start", "--name", name])
+    if result.returncode == 0:
+        _grant_guest_kvm(name, nested)
+    return result
 
 
-def restart_container(name):
+def restart_container(name, nested=False):
     """Restart a machine. Returns the ``CompletedProcess``.
 
     A machine that is already stopped skips the stop (``machine stop`` rejects
@@ -625,7 +664,10 @@ def restart_container(name):
         stop = _smolvm(["machine", "stop", "--name", name])
         if stop.returncode != 0:
             return stop
-    return _smolvm(["machine", "start", "--name", name])
+    result = _smolvm(["machine", "start", "--name", name])
+    if result.returncode == 0:
+        _grant_guest_kvm(name, nested)
+    return result
 
 
 def stop_container(name):
@@ -940,6 +982,176 @@ def flex_mount_cleanup(container, entries):
             flex_mount_remove(container, entry["name"], entry["read_only"], target)
         except RuntimeError:
             pass
+
+
+# --------------------------------------------------------------------------
+# Fuse transport (FEAT04 part 2): guest-side hooks called by cauldron.flexfuse
+# --------------------------------------------------------------------------
+
+
+def flex_fuse_mounts(container):
+    """Creation-time mounts for the fuse transport.
+
+    The agent socket goes through ``--mount-socket`` (re-resolved per
+    connection, S4); a placeholder socket is primed so creation sees one.
+    The client binary is hot-shared later (``machine mount add``) only when
+    fuse mounts are actually used.
+    """
+    flexmounts.ensure_layout(container)
+    from cauldron import flexfuse
+
+    try:
+        flexfuse.prime_socket(container)
+    except OSError as exc:
+        # AF_UNIX paths cap at 108 bytes; a deep data home disables the fuse
+        # transport rather than failing the whole start. Only meaningful to
+        # warn when a fuse mount is actually in use (native-only projects
+        # never touch the transport; a later --via fuse reports its own error).
+        if flexfuse.transport_in_use(container):
+            warnings.warn(
+                f"fuse transport unavailable (agent socket path rejected: {exc}); "
+                "use --via native or set a shorter XDG_DATA_HOME"
+            )
+        return []
+    return [
+        {
+            "source": str(flexfuse.agent_socket(container)),
+            "target": flexfuse.GUEST_SOCKET_SMOLVM,
+            "read_only": False,
+        }
+    ]
+
+
+def _fuse_mount_targets(container):
+    """Guest targets in the live machine mount table."""
+    result = _smolvm(
+        ["machine", "mount", "ls", "--name", container, "--json"], quiet=True
+    )
+    if result.returncode != 0:
+        return []
+    try:
+        data = json.loads(result.stdout or "[]")
+    except json.JSONDecodeError:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        return []
+    return [m.get("target") for m in data if isinstance(m, dict) and m.get("target")]
+
+
+def _fuse_share_client(container):
+    """Hot-share the injected client directory once (S1: live add works)."""
+    from cauldron import flexfuse
+
+    if flexfuse.FLEXBIN_GUEST in _fuse_mount_targets(container):
+        return
+    result = _smolvm(
+        [
+            "machine",
+            "mount",
+            "add",
+            "--name",
+            container,
+            "--volume",
+            f"{flexfuse.client_dir(container)}:{flexfuse.FLEXBIN_GUEST}:ro",
+        ]
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Failed to share the FUSE client: {(result.stderr or '').strip()}"
+        )
+
+
+def _fuse_mounted(container):
+    from cauldron import flexfuse
+
+    return (
+        exec_capture(
+            container,
+            ["grep", "-q", f"{flexfuse.FUSE_MNT} ", "/proc/mounts"],
+            user="0",
+        )
+        is not None
+    )
+
+
+def _fuse_start_client(container):
+    from cauldron import flexfuse
+
+    if (
+        exec_capture(container, ["test", "-S", flexfuse.GUEST_SOCKET_SMOLVM], user="0")
+        is None
+    ):
+        raise RuntimeError(
+            f"Machine {container} was created without the flex agent socket; "
+            "recreate it (cauldron rm --force && cauldron up) to enable "
+            "fuse mounts."
+        )
+    script = (
+        f"mkdir -p {flexfuse.FUSE_MNT} && "
+        f"setsid {flexfuse.FLEXBIN_GUEST}/9pfuse "
+        f"-server unix://{flexfuse.GUEST_SOCKET_SMOLVM} "
+        f"-mount {flexfuse.FUSE_MNT} -log /tmp/cauldron-9pfuse.log "
+        f">/tmp/cauldron-9pfuse.out 2>&1 < /dev/null &"
+    )
+    if exec_capture(container, ["sh", "-c", script], user="0") is None:
+        raise RuntimeError(
+            f"Failed to start the flex FUSE client in {container}; check "
+            "/tmp/cauldron-9pfuse.out inside the machine"
+        )
+
+
+def flex_fuse_entry_added(container, entry):
+    """Hot-share the client, link the export, start the mount if needed."""
+    from cauldron import flexfuse
+
+    _fuse_share_client(container)
+    mode = "ro" if entry["read_only"] else "rw"
+    link = f"{flexmounts.MOUNTS_BASE}/{mode}/{entry['name']}"
+    target = f"{flexfuse.FUSE_MNT}/{mode}/{entry['name']}"
+    script = (
+        f"mkdir -p {flexmounts.MOUNTS_BASE}/{mode} && "
+        f"ln -sfn {shlex.quote(target)} {shlex.quote(link)}"
+    )
+    if exec_capture(container, ["sh", "-c", script], user="0") is None:
+        raise RuntimeError(f"Failed to link flex mount {entry['name']!r}")
+    if not _fuse_mounted(container):
+        _fuse_start_client(container)
+
+
+def flex_fuse_entry_removed(container, entry):
+    """Drop the export's guest symlink."""
+    mode = "ro" if entry["read_only"] else "rw"
+    link = f"{flexmounts.MOUNTS_BASE}/{mode}/{entry['name']}"
+    exec_capture(container, ["rm", "-f", link], user="0")
+
+
+def flex_fuse_mount_active(container, entry):
+    """The single FUSE mount carries every fuse export."""
+    return _fuse_mounted(container)
+
+
+def flex_fuse_reset(container):
+    """Unmount the (possibly stale) in-guest FUSE mount after an agent restart.
+
+    A client left attached to the previous, dead agent still appears in
+    ``/proc/mounts`` yet fails every operation, so it is torn down before a
+    fresh client is launched. Best-effort; the caller ignores errors.
+    """
+    from cauldron import flexfuse
+
+    exec_capture(
+        container,
+        [
+            "sh",
+            "-c",
+            f"fusermount3 -u {flexfuse.FUSE_MNT} 2>/dev/null || "
+            f"fusermount -u {flexfuse.FUSE_MNT} 2>/dev/null || "
+            f"umount {flexfuse.FUSE_MNT} 2>/dev/null || true",
+        ],
+        user="0",
+    )
 
 
 # --------------------------------------------------------------------------

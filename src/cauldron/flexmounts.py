@@ -39,6 +39,11 @@ CONTAINER_RO = f"{MOUNTS_BASE}/ro"
 RW = "rw"
 RO = "ro"
 
+NATIVE = "native"
+FUSE = "fuse"
+KIND_DIR = "dir"
+KIND_FILE = "file"
+
 APPLIED = "applied"
 DEFERRED = "deferred"
 
@@ -119,12 +124,43 @@ def entry_target(name, read_only):
     return f"{CONTAINER_RO if read_only else CONTAINER_RW}/{name}"
 
 
-def _entry(name, source, read_only):
+def _entry(name, source, read_only, via=NATIVE, kind=KIND_DIR):
+    if via not in (NATIVE, FUSE):
+        raise ValueError(f"Flex mount transport must be '{NATIVE}' or '{FUSE}'")
+    if kind not in (KIND_DIR, KIND_FILE):
+        raise ValueError(f"Flex mount kind must be '{KIND_DIR}' or '{KIND_FILE}'")
     return {
         "name": validate_name(name),
         "source": _validate_source(source),
         "read_only": bool(read_only),
+        "via": via,
+        "kind": kind,
     }
+
+
+def _save_entry(entry):
+    """Serialize one manifest entry (defaults omitted for readability)."""
+    lines = [
+        "[[mount]]",
+        f"name = {json.dumps(entry['name'])}",
+        f"source = {json.dumps(entry['source'])}",
+        f"read_only = {'true' if entry['read_only'] else 'false'}",
+    ]
+    if entry.get("via", NATIVE) != NATIVE:
+        lines.append(f"via = {json.dumps(entry['via'])}")
+    if entry.get("kind", KIND_DIR) != KIND_DIR:
+        lines.append(f"kind = {json.dumps(entry['kind'])}")
+    lines.append("")
+    return lines
+
+
+def save_manifest(container, entries):
+    """Write flex mount entries to a container's manifest."""
+    ensure_layout(container)
+    lines = []
+    for entry in entries:
+        lines.extend(_save_entry(entry))
+    manifest_path(container).write_text("\n".join(lines))
 
 
 def load_manifest(container):
@@ -161,21 +197,28 @@ def load_manifest(container):
             raise ValueError(
                 f"Invalid flex mount manifest {path}: 'read_only' must be a boolean"
             )
-        entries.append(_entry(name, source, read_only))
+        via = item.get("via", NATIVE)
+        if via not in (NATIVE, FUSE):
+            raise ValueError(
+                f"Invalid flex mount manifest {path}: 'via' must be "
+                f"'{NATIVE}' or '{FUSE}'"
+            )
+        kind = item.get("kind", KIND_DIR)
+        if kind not in (KIND_DIR, KIND_FILE):
+            raise ValueError(
+                f"Invalid flex mount manifest {path}: 'kind' must be "
+                f"'{KIND_DIR}' or '{KIND_FILE}'"
+            )
+        entry = _entry(name, source, read_only, via=via, kind=kind)
+        # Keep the historical shape: transport/kind keys appear only when
+        # they differ from the defaults (all consumers read them via
+        # .get()).
+        if "via" not in item:
+            entry.pop("via")
+        if "kind" not in item:
+            entry.pop("kind")
+        entries.append(entry)
     return entries
-
-
-def save_manifest(container, entries):
-    """Write flex mount entries to a container's manifest."""
-    ensure_layout(container)
-    lines = []
-    for entry in entries:
-        lines.append("[[mount]]")
-        lines.append(f"name = {json.dumps(entry['name'])}")
-        lines.append(f"source = {json.dumps(entry['source'])}")
-        lines.append(f"read_only = {'true' if entry['read_only'] else 'false'}")
-        lines.append("")
-    manifest_path(container).write_text("\n".join(lines))
 
 
 def _find(entries, name, read_only=None):
@@ -205,6 +248,13 @@ def _flex_backend():
     return backend.active()
 
 
+def _flexfuse():
+    """Return the fuse-transport module (late import to avoid a cycle)."""
+    from cauldron import flexfuse
+
+    return flexfuse
+
+
 def flex_supported(backend_module=None):
     """Return True if the backend advertises flex-mount support.
 
@@ -222,20 +272,35 @@ def flex_reapply_at(backend_module=None):
     return point if point in ("pre-start", "post-start") else "pre-start"
 
 
-def add_mount(container, source, read_only=False):
-    """Apply a flex mount through the backend, then record it.
+def add_mount(container, source, read_only=False, via=NATIVE):
+    """Apply a flex mount through the transport, then record it.
 
-    Validates and derives everything first, calls ``flex_mount_add``, and
-    only then updates the manifest (apply-then-record). If the manifest
-    write fails after a live backend application, the backend operation is
+    Validates and derives everything first, calls the transport
+    (backend hook for native entries, :mod:`cauldron.flexfuse` for fuse
+    entries), and only then updates the manifest (apply-then-record). If
+    the manifest write fails after a live application, the application is
     best-effort reversed so no ghost entry exists. Returns
     ``(entry, outcome)`` where outcome is ``"applied"`` or ``"deferred"``.
-    Raises ``ValueError``/``FileNotFoundError`` on invalid input and
-    ``RuntimeError`` when the backend or manifest write fails.
+    Raises ``ValueError``/``FileNotFoundError`` on invalid input (single
+    file sources require the fuse transport) and ``RuntimeError`` when the
+    transport or manifest write fails.
     """
+    if via not in (NATIVE, FUSE):
+        raise ValueError(f"Flex mount transport must be '{NATIVE}' or '{FUSE}'")
     source_path = pathlib.Path(_validate_source(str(source))).resolve()
     if not source_path.is_dir():
-        raise FileNotFoundError(f"Flex mount source is not a directory: {source_path}")
+        if source_path.is_file():
+            if via == NATIVE:
+                raise ValueError(
+                    f"Flex mount source is a single file: {source_path}. "
+                    "Single files require the fuse transport "
+                    "(cauldron mount --via fuse, or flex_transport = 'fuse')."
+                )
+            kind = KIND_FILE
+        else:
+            raise FileNotFoundError(f"Flex mount source does not exist: {source_path}")
+    else:
+        kind = KIND_DIR
 
     name = validate_name(source_path.name)
     entries = load_manifest(container)
@@ -245,20 +310,30 @@ def add_mount(container, source, read_only=False):
         )
 
     target = entry_target(name, read_only)
+    entry = _entry(name, str(source_path), read_only, via=via, kind=kind)
+    if via == NATIVE:
+        entry.pop("via")
+    if kind == KIND_DIR:
+        entry.pop("kind")
     rt = _flex_backend()
-    outcome = rt.flex_mount_add(
-        container, name, str(source_path), bool(read_only), target
-    )
+    if via == NATIVE:
+        outcome = rt.flex_mount_add(
+            container, name, str(source_path), bool(read_only), target
+        )
+    else:
+        outcome = _flexfuse().mount_add(container, entry, target)
     if outcome not in (APPLIED, DEFERRED):
         outcome = APPLIED
 
-    entry = _entry(name, str(source_path), read_only)
     try:
         save_manifest(container, entries + [entry])
     except OSError as exc:
         if outcome == APPLIED:
             try:
-                rt.flex_mount_remove(container, name, bool(read_only), target)
+                if via == NATIVE:
+                    rt.flex_mount_remove(container, name, bool(read_only), target)
+                else:
+                    _flexfuse().mount_remove(container, entry)
             except Exception:
                 pass
         raise RuntimeError(
@@ -283,8 +358,11 @@ def remove_mount(container, name, read_only=None):
         raise FileNotFoundError(f"Flex mount {name!r} does not exist")
 
     target = entry_target(entry["name"], entry["read_only"])
-    rt = _flex_backend()
-    rt.flex_mount_remove(container, name, entry["read_only"], target)
+    if entry.get("via", NATIVE) == NATIVE:
+        rt = _flex_backend()
+        rt.flex_mount_remove(container, name, entry["read_only"], target)
+    else:
+        _flexfuse().mount_remove(container, entry)
 
     remaining = [e for e in entries if e is not entry]
     try:
@@ -326,17 +404,28 @@ def list_mounts(container):
         return rows
 
     running = rt.container_running(container)
-    live = (
-        rt.flex_mount_list(container, entries)
+    native_entries = [e for e in entries if e.get("via", NATIVE) == NATIVE]
+    fuse_entries = [e for e in entries if e.get("via", NATIVE) == FUSE]
+    live = rt.flex_mount_list(container, native_entries) if running else {}
+    fuse_live = (
+        {
+            entry_target(e["name"], e["read_only"]): _flexfuse().mount_active(
+                container, e
+            )
+            for e in fuse_entries
+        }
         if running
-        else {entry_target(e["name"], e["read_only"]): False for e in entries}
+        else {}
     )
     for entry in entries:
         target = entry_target(entry["name"], entry["read_only"])
         if not running:
             active, reason = False, "target stopped"
-        elif not pathlib.Path(entry["source"]).is_dir():
+        elif not _source_present(entry):
             active, reason = False, "source missing"
+        elif entry.get("via", NATIVE) == FUSE:
+            active = bool(fuse_live.get(target))
+            reason = "" if active else "not mounted"
         else:
             active = bool(live.get(target))
             reason = "" if active else "not mounted"
@@ -344,11 +433,27 @@ def list_mounts(container):
     return rows
 
 
-def reapply(container, warn=None):
+def _source_present(entry):
+    source = pathlib.Path(entry["source"])
+    if entry.get("kind", KIND_DIR) == KIND_FILE:
+        return source.is_file()
+    return source.is_dir()
+
+
+def reapply(container, warn=None, *, phase=None):
     """Re-apply recorded flex mounts, warning (not failing) on errors.
 
-    Dispatched by ``cauldron up`` at the backend's declared
-    :func:`flex_reapply_at` point.
+    ``phase`` selects which transports to handle when the caller knows where
+    it sits in the start sequence:
+
+    - ``None`` (default): handle both transports unconditionally.
+    - ``"pre-start"`` / ``"post-start"``: native binds are re-applied only at
+      the backend's advertised :func:`flex_reapply_at` point (a host bind
+      lands whether or not the target runs), while fuse mounts are re-applied
+      **only** after the target has started, since establishing the in-guest
+      FUSE mount requires a running target. This lets a stopped container's
+      fuse exports be re-established at start instead of being skipped, and
+      re-establishes a restarted container's client that the restart killed.
     """
     if warn is None:
         warn = warnings.warn
@@ -360,10 +465,18 @@ def reapply(container, warn=None):
     if not entries:
         return
     rt = _flex_backend()
-    try:
-        rt.flex_mount_reapply(container, entries, warn)
-    except Exception as exc:
-        warn(f"Flex mount re-apply failed: {exc}")
+    advertised = flex_reapply_at(rt)
+    handle_native = phase is None or phase == advertised
+    handle_fuse = phase is None or phase == "post-start"
+    native_entries = [e for e in entries if e.get("via", NATIVE) == NATIVE]
+    fuse_entries = [e for e in entries if e.get("via", NATIVE) == FUSE]
+    if native_entries and handle_native:
+        try:
+            rt.flex_mount_reapply(container, native_entries, warn)
+        except Exception as exc:
+            warn(f"Flex mount re-apply failed: {exc}")
+    if fuse_entries and handle_fuse:
+        _flexfuse().reapply(container, fuse_entries, warn)
 
 
 def cleanup(container, warn=None):
@@ -382,9 +495,14 @@ def cleanup(container, warn=None):
         warn(str(exc))
         entries = []
     rt = _flex_backend()
-    if entries and flex_supported(rt):
+    native_entries = [e for e in entries if e.get("via", NATIVE) == NATIVE]
+    if native_entries and flex_supported(rt):
         try:
-            rt.flex_mount_cleanup(container, entries)
+            rt.flex_mount_cleanup(container, native_entries)
         except Exception as exc:
             warn(f"Flex mount cleanup failed: {exc}")
+    try:
+        _flexfuse().cleanup(container)
+    except Exception as exc:
+        warn(f"Fuse agent cleanup failed: {exc}")
     shutil.rmtree(flex_root(container), ignore_errors=True)

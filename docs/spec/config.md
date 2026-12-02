@@ -34,12 +34,12 @@ nested = true
 Passes smolvm's `--nested` on `machine create`, giving the guest its own
 `/dev/kvm` so it can run VMs itself (for example a Cauldron inside the
 machine using the smolvm backend). Off by default; the host must support
-nested KVM or smolvm fails the machine start cleanly. The guest's workload
-user is unprivileged and cannot open `/dev/kvm` until it is granted access,
-so do that after the machine starts, as root, with a command into the guest —
-for example `smolvm machine exec --name <machine> --user 0 -- sh -c
-'setfacl -m u:$(id -u cauldron):rw /dev/kvm'` (or `chmod`/group the node if
-the image lacks `setfacl`).
+nested KVM or smolvm fails the machine start cleanly. The guest's `/dev/kvm`
+is root-owned, so after every successful machine start Cauldron grants the
+workload user access with a root exec into the guest — `setfacl -m
+u:<uid>:rw /dev/kvm`, or `chmod 666` on images without `setfacl` — and warns
+with the manual remedy if the grant fails. Lifecycle scripts run as the
+workload user and could not perform this grant themselves.
 
 ### `[container]` — container runtime options
 
@@ -175,6 +175,20 @@ Transport per backend:
 - **smolvm**: exports use smolvm's native `machine mount` (unprivileged, live while the machine runs). Machine mounts drop when the machine stops, so every `cauldron up` re-applies the recorded entries; `mount`/`umount` against a stopped machine record (or forget) the entry and report it deferred to the next `up`.
 
 The toggle only takes effect when the container is (re)created (`cauldron up --build`), because the Podman flex roots are creation-time mounts. On a platform or backend without flex support (for example Podman on macOS) the toggle is accepted: `cauldron up` warns and continues without flex mounts, and `mount`/`umount` refuse. A malformed manifest is reported as an error when flex mounts are used, never silently dropped.
+
+#### `flex_transport`
+
+Default transport for flex mounts. One of `native` (the default) or `fuse`. A per-mount override is available with `cauldron mount --via`, so this sets the default, not a hard limit; entries remember the transport they were created with. Merged like other `[container]` keys.
+
+```toml
+[container]
+flex_transport = "fuse"
+```
+
+- **native** uses the backend's own live-mount mechanism (Podman host `mount --bind`, smolvm `machine mount`). It cannot export single files, and (on Podman) adding a mount needs host `sudo` mount privileges.
+- **fuse** runs a Cauldron-vendored 9P agent on the host that serves the export list to a Cauldron-injected client mounted inside the target. It adds no `sudo` requirement, exports **single files** as well as directories, and needs only a usable `/dev/fuse` in the target image — the client binary is injected by Cauldron, and `fusermount3` is optional (the injected client mounts directly as root with `allow_other`). Creating a target with fuse mounts enabled passes `--device /dev/fuse` and `--cap-add sys_admin` (Podman), so wiring is unconditional and switching a mount to fuse never needs a recreate. The agent and client are built on first use from [`tools/flex/`](../../tools/flex/README.md) into `$XDG_CACHE_HOME/cauldron/flex/`, which requires a Go toolchain on the host.
+
+The two transports can be mixed within one project (each entry records its own `via`). See the [security notes](../security.md) on the fuse agent.
 
 #### `ports`
 
@@ -343,6 +357,7 @@ With the project config above, the effective configuration is:
 - A device must be a string. Non-string device entries raise an error when the config is loaded.
 - A known-hosts entry must be a string in `hostname:ip` format. Entries without a colon raise an error when the config is loaded.
 - `flex_mounts` must be a boolean.
+- `flex_transport` must be `native` or `fuse`; any other value raises an error when the config is loaded.
 - Overlapping mount targets, host ports, device paths, or known-hosts hostnames are allowed but produce a warning; the last defined value wins.
 - Invalid TOML continues to raise the same TOML parsing error as before.
 

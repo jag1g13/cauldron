@@ -9,10 +9,12 @@ Revised after review. Split into two parts with separate gates:
   are done (see [Spikes](#spikes)) and the podman-only pilot on
   `feat/dynamic-mounts` is rebased onto current `main` — part 1 supersedes the
   pilot's branch-local spec `FEAT02-flex-mounts.md` and reuses its machinery.
-- **Part 2 — FUSE-over-socket portable transport**: **deferred proposal**. Not
-  to be scheduled until a backend with no native hot-mount actually needs it.
-  Its host-side server component is currently unidentified; identifying it is
-  spike S3 and is the gate for the whole part.
+- **Part 2 — FUSE-over-socket portable transport**: **activated
+  2026-11-30**. Spikes S3–S6 passed (`spike/flex-fuse/`): the component pair
+  is `hugelgupf/p9` (host agent) + `homura guest/9pfuse` (in-target FUSE
+  client), vendored under `tools/flex/`. Activated for testing and for the
+  capability the native transports lack: single-file mounts. The host-side
+  server component question was resolved by spike S3.
 
 ## Summary
 
@@ -40,6 +42,22 @@ every transport must present:
 /home/cauldron/mounts/rw/<name>   read/write exports
 /home/cauldron/mounts/ro/<name>   read-only exports
 ```
+
+### Transport selection
+
+The transport is selected per mount, with a project-level default:
+
+- `[container] flex_transport = "native" | "fuse"` in the project config
+  (default `native`).
+- `cauldron mount ... --via native|fuse` overrides the default for one
+  mount. The choice is recorded in the manifest entry (`via`), so
+  reapply/umount/list work per entry without re-consulting config; a
+  project may mix transports.
+- Directory sources may use either transport. **File sources require
+  `via = fuse`** (the native transports cannot hot-attach single files);
+  `mount` with a file source and `--via native` (explicit or defaulted)
+  fails with the remediation "use --via fuse". `mounts` displays the
+  transport of each entry.
 
 ## Motivation
 
@@ -266,11 +284,15 @@ in-process mocking, skips when facilities are absent):
 - unsupported platform/backend: warn-and-continue on `up`, refusal on
   `mount`/`umount`.
 
-## Part 2 (deferred): FUSE-over-socket transport
+## Part 2 (activated 2026-11-30): FUSE-over-socket transport
 
-Not scheduled until (a) a backend needs it and (b) spikes S3–S6 pass. The
-agent described here is also the audit/access-control point of the feature;
-native transports do not benefit from it (see [Security](#security)).
+Spikes S3–S6 passed (`spike/flex-fuse/`; prototypes in
+`spike/flex-fuse/agent-src/`; only the S5 SELinux sub-item deferred to a
+Fedora/RHEL host). The activation trigger is the owner's request for a
+testable alternative transport plus the capability the native transports
+lack — single-file mounts. The agent described here is also the
+audit/access-control point of the feature; native transports do not benefit
+from it (see [Security](#security)).
 
 ### Architecture
 
@@ -283,7 +305,8 @@ host (Cauldron, unprivileged)
   |
   +- control channel passed into the target ONCE, at creation:
          podman : -v <agent-dir>:/run/cauldron (the directory, not the socket)
-                 plus --device /dev/fuse
+                 plus --device /dev/fuse and --cap-add sys_admin
+                 (S5: non-root mounts need the cap and fusermount3 in the image)
          smolvm : --mount-socket <agent-socket>:<guest path>
   |
   +- target
@@ -296,10 +319,10 @@ Design points:
 
 - **Serve the socket from its own directory and pass the directory.** A bind
   mount of a socket *file* pins the inode: if the agent ever recreates its
-  socket, the target keeps a dead endpoint. Mounting the socket's parent
-  directory makes inode rotation invisible. Whether smolvm's
-  `--mount-socket` proxy tolerates agent-side rotation is spike S4's first
-  question.
+  socket, the target keeps a dead endpoint (S4 confirmed this failure mode
+  live with podman). Mounting the socket's parent directory makes inode
+  rotation invisible; smolvm's `--mount-socket` re-resolves the host path
+  per connection, so rotation is visible there too (S4).
 - **Cauldron owns the agent lifecycle.** `up` starts the agent, `stop` and `rm`
   stop it; a supervisor restarts it if it crashes while the target runs.
 - **Cauldron owns the in-guest FUSE mount**, performed post-start, so the
@@ -314,14 +337,38 @@ Design points:
   errors under `/home/cauldron/mounts` and the documented remedy is
   `cauldron up`. Reconnect-behaviour and hang symptoms are recorded by S4.
 - **The protocol is pluggable and must not leak.** The candidate is 9P with an
-  off-the-shelf FUSE client (`fuse9p` or similar), but the host-side server
-  is currently **unidentified** — S3 must name a maintained implementation
-  (Python library or vendored binary) or recommend a custom minimal protocol
-  instead. No shared code may depend on the choice.
-- **Image requirements are explicit, verified, not silent.** Targets used
-  with the FUSE transport need `fusermount3` and the chosen client in the
-  image; `cauldron check` verifies them (and `/dev/fuse`) and fails with the
-  remedy rather than auto-installing.
+  off-the-shelf FUSE client. S3 identified the pair (see
+  `spike/flex-fuse/RESULTS-s3-protocol-components.md`): host-side server
+  `hugelgupf/p9` (vendored binary, 9P2000.L) and in-guest client
+  `lun-4/homura guest/9pfuse` (vendored), with live interop proven; no
+  custom protocol is needed. No shared code may depend on the choice.
+- **Image requirements are explicit, verified, not silent — and minimal.**
+  The FUSE client binary is **injected by Cauldron** (from the shared flex
+  directory, executed detached as root in the target with
+  `allow_other`), so target images need only a usable `/dev/fuse`;
+  `cauldron check` verifies it and warns (does not fail) when
+  `fusermount3` is absent, since the non-root fallback is the only path
+  that needs it. (Amended from the original client-in-image plan: the
+  spike showed injection works on both backends and spares every user
+  image from bundling a Cauldron-vendored binary.)
+- **Wiring is unconditional.** Containers and machines are created with the
+  fuse prerequisites always: podman `-v <flex-dir>:/run/cauldron
+  --device /dev/fuse --cap-add sys_admin`, smolvm `--mount-socket
+  <agent-socket>:<guest path>` plus a runtime share of the flex `bin/`
+  directory for the client. Wiring is cheap and idempotent; making it
+  conditional would strand targets created before fuse was first used
+  (recreating a smolvm machine destroys its rootfs). `--cap-add sys_admin`
+  confines its effect to the container's own namespaces; see
+  [Security](#security).
+- **The agent consumes the Cauldron manifest directly** (the same file the
+  shared layer writes), re-read per operation: live add/remove is a
+  manifest edit, and no separate registration protocol exists. Manifest
+  entries carry `kind: dir | file`; a file export is presented as a leaf
+  file, opened `openat2(RESOLVE_BENEATH)` from its pinned parent directory.
+- **Vendored components build on demand.** `tools/flex/` holds the agent
+  and client sources; first use of the fuse transport runs `go build` into
+  `~/.cache/cauldron/flex/` (cached by source hash); a missing Go toolchain
+  fails with the install remedy. No Go dependency at install time.
 
 ### Security
 
@@ -335,13 +382,22 @@ enforced by the shared layer. The agent's genuine additions over native are:
   `$XDG_DATA_HOME/cauldron/flex-mounts/<container>/agent.log` (exact format
   at implementation; note that logging file access records user paths — the
   log must be documented and easy to disable);
-- **subpath scoping** (possible later; directories-only now);
+- **subpath scoping**: single-file exports (one file, not its directory),
+  served as a leaf with `openat2(RESOLVE_BENEATH)` from its pinned parent;
+  deeper subpath policies may come later;
 - **one enforcement point** that backends without a native hot-mount inherit.
 
 The agent must treat the socket peer as untrusted: defensive protocol
-parsing, path walks clamped to export roots, per-export ro/rw enforced
-server-side. The host socket directory is `0700`, owned by the project user,
-not reachable by other local users. Inside the single-user target the socket
+parsing, path walks clamped to export roots (kernel-enforced
+`openat2(RESOLVE_BENEATH)` in the vendored agent — S6 proved symlink and
+`..` escapes fail), per-export ro/rw enforced server-side (EROFS), and an
+agent socket mode of `0777` (rootless containers reach the host socket as
+subuid-mapped peers, so the same-uid model cannot gate it; the boundary is
+the server, and smolvm publishes its guest socket 0777 too). The host socket
+directory is `0700`, owned by the project user, not reachable by other
+local users. Container creation adds `--cap-add sys_admin` unconditionally
+(podman); it is confined to the container's own user/mount namespaces and
+does not weaken the host boundary. Inside the single-user target the socket
 is reachable by any target process — accepted, and the same trust posture as
 the podman-native `sudo` bind and as world-writable mounted sockets
 (`--mount-socket`). The security documentation must state that flex mounts
@@ -395,10 +451,13 @@ conventions; the actionable breakdown lives in
 
 ## Open questions
 
-- Which host-side server and FUSE client (S3) — the part 2 gate; a custom
-  minimal protocol remains the fallback if no maintained 9P pair exists.
-- Whether smolvm's `--mount-socket` re-resolves a recreated host socket, and
-  what a guest observes when the agent dies (S4).
+- ~~Which host-side server and FUSE client (S3)~~ — resolved by S3:
+  `hugelgupf/p9` server + `homura guest/9pfuse` client, 9P2000.L, vendored
+  (see `spike/flex-fuse/`).
+- ~~Whether smolvm's `--mount-socket` re-resolves a recreated host socket, and
+  what a guest observes when the agent dies (S4)~~ — resolved by S4: it
+  re-resolves per connection; a dead agent yields EIO (never a hang), and
+  restart + remount heals (see `spike/flex-fuse/RESULTS-control-channel.md`).
 - macOS / Podman Machine: can a host socket be passed into the guest at all
   (S4, when that backend lands).
 - FUSE-less future VM guests would need the native path or a third transport.
@@ -410,10 +469,11 @@ Part 1 covers: the backend interface for flex mounts; the shared CLI, manifest,
 name validation, reapply, and teardown; native transports for Podman and
 smolvm; the `flex_mounts` toggle.
 
-Part 2 (deferred) covers: the FUSE-over-socket transport, its host-side agent
-with audit and containment, the control-channel wiring, and `check`
-verification of image requirements.
+Part 2 (activated) covers: the FUSE-over-socket transport, its host-side
+agent with audit and containment, the control-channel wiring, `check`
+verification of image requirements, transport selection (project default +
+per-mount `--via`), and single-file sources (fuse transport only).
 
 Neither part covers: nested mounts below the top level of a flex mount;
-non-directory sources; per-file policy; a general-purpose host file server or
+per-file policy; a general-purpose host file server or
 networked filesystem; host device passthrough; Windows behaviour.

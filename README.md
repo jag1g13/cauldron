@@ -9,9 +9,8 @@ Cauldron is a developer-friendly command-line tool for creating containerised de
 - Custom Dockerfiles layered on top of the configured base image via the `CAULDRON_BASE` build argument.
 - Environment variable customisation via `~/.config/cauldron/cauldron.toml` or `.cauldron/cauldron.toml`.
 - Additional mounts, port forwards, and known-hosts entries declared in the config file.
-- Optional flex mounts for adding host directories to a running container without recreating it (Linux only).
+- Optional flex mounts: export host directories (and, on the fuse transport, single files) into a running environment at `/home/cauldron/mounts/{rw,ro}/<name>` without recreating it (Linux only).
 - Commands for checking dependencies, initialising projects, starting/restarting, stopping, removing, listing, executing into, and opening VSCode via Remote-SSH in containers.
-- Opt-in flex mounts: export host directories into a running environment at `/home/cauldron/mounts/{rw,ro}/<name>` without recreating it.
 
 ## Quick start
 
@@ -74,7 +73,10 @@ nested = true
 ```
 
 This passes smolvm's `--nested` on machine creation; the host must support
-nested KVM or smolvm fails the start cleanly.
+nested KVM or smolvm fails the start cleanly. Cauldron then grants the
+project user access to the guest's `/dev/kvm` automatically on every
+machine start (`setfacl`, or `chmod 666` where `setfacl` is unavailable),
+so nested VMs work from inside the guest without a manual root step.
 
 ### Base image
 
@@ -172,7 +174,8 @@ Project mounts override global mounts when they share the same `target`. If SELi
 ### Flex mounts
 
 Configured mounts are fixed at container creation. Flex mounts let a **running**
-project see new host directories without being recreated. They are opt-in:
+project see new host directories (and, on the fuse transport, single files)
+without being recreated. They are opt-in:
 
 ```toml
 [container]
@@ -182,47 +185,40 @@ flex_mounts = true
 ```bash
 cauldron mount ~/projects/my-tool            # -> /home/cauldron/mounts/rw/my-tool
 cauldron mount ~/secrets --read-only         # -> /home/cauldron/mounts/ro/secrets
+cauldron mount ./config.toml --via fuse      # a single file needs the fuse transport
 cauldron mounts                              # name, mode, live state, reason
 cauldron umount my-tool
 ```
 
-The export name is the source directory's basename. Entries are recorded per
-container in `~/.local/share/cauldron/flex-mounts/<container>/mounts.toml`,
-re-applied by `cauldron up`, and torn down by `cauldron rm`. The mechanism
-differs per backend but the contract above does not:
+The export name is the source's basename. Entries are recorded per container in
+`~/.local/share/cauldron/flex-mounts/<container>/mounts.toml`, re-applied by
+`cauldron up`, and torn down by `cauldron rm`. Each entry remembers the
+transport it was created with; the default is set by `[container]
+flex_transport` and overridden per mount with `--via`.
 
-- **Podman** (Linux only): host `mount --bind` under per-container roots that
-  are mounted into the container with `slave` propagation. Adds use `sudo`
-  unless Cauldron already runs as root.
-- **smolvm**: smolvm's native `machine mount` (unprivileged and live while the
-  machine runs). Machine mounts drop when the machine stops, so `up` re-applies
-  them; `mount`/`umount` against a stopped machine record the entry and defer
-  to the next `cauldron up`.
+- **native** (default) uses the backend's own live-mount mechanism. **Podman**
+  (Linux only): host `mount --bind` under per-container roots mounted with
+  `slave` propagation; adds use `sudo` unless Cauldron already runs as root.
+  **smolvm**: smolvm's native `machine mount` (unprivileged, live while the
+  machine runs); mounts drop when the machine stops, so `up` re-applies them and
+  `mount`/`umount` against a stopped machine defer to the next `cauldron up`.
+- **fuse** runs a Cauldron-vendored 9P agent on the host that serves the export
+  list to a Cauldron-injected client mounted inside the target. It needs no host
+  `sudo`, exports **single files** as well as directories, and the target image
+  needs only a usable `/dev/fuse` (the client is injected and mounts directly as
+  root, so `fusermount3` is optional). Creating a target with fuse mounts
+  enabled passes `--device /dev/fuse` and `--cap-add sys_admin`, so switching a
+  mount to fuse never needs a recreate. The agent and client are built on first
+  use from [`tools/flex/`](tools/flex/README.md) into
+  `$XDG_CACHE_HOME/cauldron/flex/`, which requires a **Go toolchain** on the
+  host.
 
-On a platform or backend without support (for example Podman on macOS) `up`
-warns and continues, and `mount`/`umount` refuse. The toggle takes effect when
-the container is next (re)created. **Security:** flex mounts extend host access
-to the project — they are access-granting, not isolation (see
-[docs/security.md](docs/security.md)).
-
-### Flex mounts
-
-Flex mounts let a running container see new host directories without being recreated. Enable them with a toggle:
-
-```toml
-[container]
-flex_mounts = true
-```
-
-Cauldron creates a read/write and a read-only root on the host and bind-mounts them into the container at `/home/cauldron/mounts/rw` and `/home/cauldron/mounts/ro` using slave mount propagation (Linux only). Add a directory live with:
-
-```bash
-cauldron mount ~/projects/my-tool
-```
-
-It then appears at `/home/cauldron/mounts/rw/my-tool`. Use `--read-only` to place it under `ro/`. Remove it with `cauldron umount my-tool`, and list recorded mounts with `cauldron mounts`. Recorded mounts are re-applied on `cauldron up`, and cleaned up on `cauldron rm`.
-
-The host layout lives under `~/.local/share/cauldron/flex-mounts/<container>/` (or `$XDG_DATA_HOME/cauldron/flex-mounts/<container>/`). Adding a mount requires host permission to create a bind mount, so Cauldron invokes `sudo` unless it is already running as root. Mount propagation also requires the host mount containing the flex root to be shared; most systemd hosts already are.
+The two transports can be mixed within one project. On a platform or backend
+without support (for example Podman on macOS) `up` warns and continues, and
+`mount`/`umount` refuse. The toggle takes effect when the container is next
+(re)created. **Security:** flex mounts extend host access to the project — they
+are access-granting, not isolation, and the fuse agent is a host-side service
+(see [docs/security.md](docs/security.md)).
 
 ### Ports
 

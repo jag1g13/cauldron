@@ -116,6 +116,90 @@ def test_run_container_with_nested_exposes_guest_kvm(fake_smolvm):
     assert "--nested" in create_call
 
 
+def test_nested_machine_grants_workload_user_guest_kvm(fake_smolvm):
+    fake_smolvm.respond(["machine", "create"], returncode=0)
+    smolvm.run_container(
+        "cauldron-foo", "img:latest", "/p", "/p", 1000, 1000, nested=True
+    )
+    grants = [
+        c
+        for c in fake_smolvm.calls()
+        if c[:5] == ["machine", "exec", "--name", "cauldron-foo", "--user"]
+        and c[c.index("--") + 1 :][:1] == ["setfacl"]
+    ]
+    assert grants == [
+        [
+            "machine",
+            "exec",
+            "--name",
+            "cauldron-foo",
+            "--user",
+            "0",
+            "--",
+            "setfacl",
+            "-m",
+            f"u:{os.getuid()}:rw",
+            "/dev/kvm",
+        ]
+    ]
+
+
+def test_start_container_with_nested_grants_guest_kvm(fake_smolvm):
+    smolvm.start_container("cauldron-foo", nested=True)
+    assert any(
+        c[c.index("--") + 1 :][:1] == ["setfacl"]
+        for c in fake_smolvm.calls()
+        if c[:5] == ["machine", "exec", "--name", "cauldron-foo", "--user"]
+        and "--" in c
+    )
+
+
+def test_start_container_without_nested_does_not_grant(fake_smolvm):
+    smolvm.start_container("cauldron-foo")
+    assert not [c for c in fake_smolvm.calls() if c[:2] == ["machine", "exec"]]
+
+
+def test_nested_machine_without_guest_kvm_warns_without_granting(fake_smolvm):
+    fake_smolvm.respond(["machine", "create"], returncode=0)
+    fake_smolvm.respond(
+        ["machine", "exec", "--name", "cauldron-foo", "--user", "0", "--", "test"],
+        returncode=1,
+    )
+    with pytest.warns(UserWarning, match="has no /dev/kvm in the guest"):
+        smolvm.run_container(
+            "cauldron-foo", "img:latest", "/p", "/p", 1000, 1000, nested=True
+        )
+    assert not [c for c in fake_smolvm.calls() if "setfacl" in c]
+
+
+def test_nested_machine_falls_back_to_chmod_without_setfacl(fake_smolvm):
+    fake_smolvm.respond(["machine", "create"], returncode=0)
+    fake_smolvm.respond(
+        ["machine", "exec", "--name", "cauldron-foo", "--user", "0", "--", "which"],
+        returncode=1,
+    )
+    smolvm.run_container(
+        "cauldron-foo", "img:latest", "/p", "/p", 1000, 1000, nested=True
+    )
+    assert any(
+        c[c.index("--") + 1 :][:3] == ["chmod", "666", "/dev/kvm"]
+        for c in fake_smolvm.calls()
+        if "--" in c
+    )
+
+
+def test_nested_machine_kvm_grant_failure_warns_with_remediation(fake_smolvm):
+    fake_smolvm.respond(["machine", "create"], returncode=0)
+    fake_smolvm.respond(
+        ["machine", "exec", "--name", "cauldron-foo", "--user", "0", "--", "setfacl"],
+        returncode=1,
+    )
+    with pytest.warns(UserWarning, match="Could not grant the workload user"):
+        smolvm.run_container(
+            "cauldron-foo", "img:latest", "/p", "/p", 1000, 1000, nested=True
+        )
+
+
 def test_image_tar_path_uses_override_dir_and_sanitizes(tmp_path, monkeypatch):
     monkeypatch.setenv("CAULDRON_SMOLTAR_DIR", str(tmp_path / "tar"))
     path = smolvm.image_tar_path("docker.io/library/debian:trixie-slim")

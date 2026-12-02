@@ -135,21 +135,23 @@ By default, `rm` only removes a stopped container. Removing a container also unm
 cauldron mount SOURCE [OPTIONS]
 ```
 
-Exports a host directory into the project's flex-mount roots so it appears inside a running target without recreating it, at `/home/cauldron/mounts/rw/<name>` (or `ro/`). Requires `[container] flex_mounts = true` and a backend/platform with flex-mount support.
+Exports a host directory (or, with `--via fuse`, a single file) into the project's flex-mount roots so it appears inside a running target without recreating it, at `/home/cauldron/mounts/rw/<name>` (or `ro/`). Requires `[container] flex_mounts = true` and a backend/platform with flex-mount support.
 
 ### Options
 
 | Option | Description |
 |---|---|
 | `--read-only` | Place the export under the read-only root (`/home/cauldron/mounts/ro`) instead of the read/write root. |
+| `--via {native,fuse}` | Transport override. Defaults to `[container] flex_transport`. `native` uses the backend's own live-mount mechanism (Podman host bind, smolvm `machine mount`); `fuse` routes the export through the host 9P agent and an in-target FUSE mount. `fuse` is **required** for single-file sources. |
 | `--name NAME` | Use `NAME` instead of the default project container. |
 
 ### Behaviour
 
-- `SOURCE` must be an existing directory; the export name is its basename and must be unique within the chosen root (the same name may exist in both roots).
+- `SOURCE` must be an existing path; the export name is its basename and must be unique within the chosen root (the same name may exist in both roots). A directory works on either transport; a **single-file** source requires `--via fuse` (the command refuses with this remedy otherwise).
 - Apply, then record: the backend operation runs first and only then the entry is written to the container's `mounts.toml`; if the manifest write fails the backend operation is reversed. Nothing is recorded when the backend fails.
-- **Applied vs deferred**: with the Podman backend the host bind lands whether or not the container runs (output says `Mounted ...`). With the smolvm backend a stopped machine cannot be hot-mounted, so the entry is recorded and the output says it is deferred to the next `cauldron up`.
+- **Applied vs deferred**: on the native transport the Podman host bind lands whether or not the container runs (output says `Mounted ...`). With the smolvm backend a stopped machine cannot be hot-mounted (and the fuse transport needs a live agent in the target), so the entry is recorded and the output says it is deferred to the next `cauldron up`.
 - On a backend/platform without flex support (macOS Podman propagation, a smolvm without `machine mount`) the command refuses with a clear message.
+- The fuse transport builds its vendored agent and client on demand into `$XDG_CACHE_HOME/cauldron/flex/` on first use; a missing or too-old Go toolchain is reported with a remedy rather than attempted silently.
 
 ## `umount`
 
