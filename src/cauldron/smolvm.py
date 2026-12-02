@@ -984,7 +984,6 @@ def flex_mount_cleanup(container, entries):
             pass
 
 
-
 # --------------------------------------------------------------------------
 # Fuse transport (FEAT04 part 2): guest-side hooks called by cauldron.flexfuse
 # --------------------------------------------------------------------------
@@ -1080,9 +1079,10 @@ def _fuse_mounted(container):
 def _fuse_start_client(container):
     from cauldron import flexfuse
 
-    if exec_capture(
-        container, ["test", "-S", flexfuse.GUEST_SOCKET_SMOLVM], user="0"
-    ) is None:
+    if (
+        exec_capture(container, ["test", "-S", flexfuse.GUEST_SOCKET_SMOLVM], user="0")
+        is None
+    ):
         raise RuntimeError(
             f"Machine {container} was created without the flex agent socket; "
             "recreate it (cauldron rm --force && cauldron up) to enable "

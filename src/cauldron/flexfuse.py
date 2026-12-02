@@ -298,4 +298,3 @@ def stop_agent(container):
         pidfile.unlink(missing_ok=True)
     if sock.exists():
         sock.unlink(missing_ok=True)
-

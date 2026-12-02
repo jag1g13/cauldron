@@ -167,7 +167,9 @@ def test_run_container_applies_environment(base_image, scratch, tmp_path):
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(not _has_go(), reason="fuse transport builds the agent/client (needs go)")
+@pytest.mark.skipif(
+    not _has_go(), reason="fuse transport builds the agent/client (needs go)"
+)
 def test_fuse_transport_roundtrip(base_image, scratch, tmp_path, monkeypatch):
     """Integrated fuse transport on a real rootless container.
 
@@ -212,19 +214,23 @@ def test_fuse_transport_roundtrip(base_image, scratch, tmp_path, monkeypatch):
         assert flexfuse.agent_alive(name) is True
         link = f"{flexmounts.MOUNTS_BASE}/rw/{entry['name']}"
         assert "rw-marker" in podman.exec_capture(name, ["cat", f"{link}/hello.txt"])
-        assert podman.exec_check(
-            name, ["sh", "-c", f"echo from-guest > {link}/new.txt"]
-        ) is True
+        assert (
+            podman.exec_check(name, ["sh", "-c", f"echo from-guest > {link}/new.txt"])
+            is True
+        )
         assert (src / "new.txt").read_text() == "from-guest\n"
 
-        ro_entry, _ = flexmounts.add_mount(name, str(ro_src), read_only=True, via="fuse")
+        ro_entry, _ = flexmounts.add_mount(
+            name, str(ro_src), read_only=True, via="fuse"
+        )
         ro_link = f"{flexmounts.MOUNTS_BASE}/ro/{ro_entry['name']}"
         assert "readonly-marker" in podman.exec_capture(
             name, ["cat", f"{ro_link}/secret.txt"]
         )
-        assert podman.exec_check(
-            name, ["sh", "-c", f"echo nope > {ro_link}/w.txt"]
-        ) is False
+        assert (
+            podman.exec_check(name, ["sh", "-c", f"echo nope > {ro_link}/w.txt"])
+            is False
+        )
 
         file_entry, _ = flexmounts.add_mount(name, str(single), via="fuse")
         file_link = f"{flexmounts.MOUNTS_BASE}/rw/{file_entry['name']}"

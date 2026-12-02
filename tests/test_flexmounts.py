@@ -478,9 +478,7 @@ def test_add_mount_missing_source_is_file_not_found(flex_home, fake_backend, tmp
 def test_add_mount_file_via_fuse_records_kind(
     flex_home, fake_backend, fake_fuse, source_file
 ):
-    entry, outcome = flexmounts.add_mount(
-        "c1", source_file, via=flexmounts.FUSE
-    )
+    entry, outcome = flexmounts.add_mount("c1", source_file, via=flexmounts.FUSE)
     assert outcome == "applied"
     assert entry["kind"] == "file" and entry["via"] == "fuse"
     assert fake_fuse.added == [("c1", "single.conf", "file")]
@@ -517,9 +515,7 @@ def test_add_mount_fuse_rollback_on_manifest_failure(
     assert fake_fuse.removed == ["data"]
 
 
-def test_remove_mount_fuse_dispatches(
-    flex_home, fake_backend, fake_fuse, source_dir
-):
+def test_remove_mount_fuse_dispatches(flex_home, fake_backend, fake_fuse, source_dir):
     flexmounts.add_mount("c1", source_dir, via=flexmounts.FUSE)
     entry = flexmounts.remove_mount("c1", "data")
     assert entry["via"] == "fuse"
@@ -527,7 +523,9 @@ def test_remove_mount_fuse_dispatches(
     assert fake_backend.removed == []
 
 
-def test_list_mounts_mixed_transports(flex_home, fake_backend, fake_fuse, source_dir, tmp_path):
+def test_list_mounts_mixed_transports(
+    flex_home, fake_backend, fake_fuse, source_dir, tmp_path
+):
     native = tmp_path / "native-src"
     native.mkdir()
     flexmounts.add_mount("c1", native)
@@ -544,7 +542,9 @@ def test_list_mounts_mixed_transports(flex_home, fake_backend, fake_fuse, source
     assert rows["data"]["reason"] == "not mounted"
 
 
-def test_list_mounts_fuse_source_missing(flex_home, fake_backend, fake_fuse, source_file):
+def test_list_mounts_fuse_source_missing(
+    flex_home, fake_backend, fake_fuse, source_file
+):
     flexmounts.add_mount("c1", source_file, via=flexmounts.FUSE)
     source_file.unlink()
     rows = {r["name"]: r for r in flexmounts.list_mounts("c1")}
@@ -552,7 +552,9 @@ def test_list_mounts_fuse_source_missing(flex_home, fake_backend, fake_fuse, sou
     assert rows["single.conf"]["reason"] == "source missing"
 
 
-def test_reapply_splits_by_transport(flex_home, fake_backend, fake_fuse, source_dir, tmp_path):
+def test_reapply_splits_by_transport(
+    flex_home, fake_backend, fake_fuse, source_dir, tmp_path
+):
     native = tmp_path / "native-src"
     native.mkdir()
     flexmounts.add_mount("c1", native)

@@ -151,9 +151,7 @@ def test_smolvm_flex_fuse_mounts_silent_when_native_only(flex_home, monkeypatch)
         raise OSError("AF_UNIX path too long")
 
     monkeypatch.setattr(flexfuse, "prime_socket", boom)
-    flexmounts.save_manifest(
-        "c1", [{"name": "d", "source": "/x", "read_only": False}]
-    )
+    flexmounts.save_manifest("c1", [{"name": "d", "source": "/x", "read_only": False}])
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert smolvm.flex_fuse_mounts("c1") == []
@@ -208,16 +206,16 @@ def test_smolvm_entry_added_shares_links_and_starts(flex_home, monkeypatch):
 
 def test_smolvm_start_client_requires_guest_socket(flex_home, monkeypatch):
     monkeypatch.setattr(
-        smolvm, "exec_capture", lambda c, cmd, user=None: None if cmd[0] == "test" else ""
+        smolvm,
+        "exec_capture",
+        lambda c, cmd, user=None: None if cmd[0] == "test" else "",
     )
     with pytest.raises(RuntimeError, match="recreate"):
         smolvm._fuse_start_client("c1")
 
 
 def test_smolvm_share_client_skips_when_present(flex_home, monkeypatch):
-    monkeypatch.setattr(
-        smolvm, "_fuse_mount_targets", lambda c: ["/opt/cauldron-flex"]
-    )
+    monkeypatch.setattr(smolvm, "_fuse_mount_targets", lambda c: ["/opt/cauldron-flex"])
     seen = []
     monkeypatch.setattr(smolvm, "_smolvm", lambda *a, **k: seen.append(a))
     smolvm._fuse_share_client("c1")

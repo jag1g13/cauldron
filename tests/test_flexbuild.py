@@ -23,9 +23,11 @@ def _stub_go(tmp_path, version="go1.24.10", calls_file=None):
     calls = calls_file or tmp_path / "unused-calls"
     script.write_text(
         "#!/bin/sh\n"
-        'if [ "$1" = "version" ]; then echo "go version ' + version + ' linux/amd64"; exit 0; fi\n'
-        "if [ \"$1\" = \"build\" ]; then\n"
-        "  while [ $# -gt 0 ]; do if [ \"$1\" = \"-o\" ]; then shift; : > \"$1\"; chmod +x \"$1\"; fi; shift; done\n"
+        'if [ "$1" = "version" ]; then echo "go version '
+        + version
+        + ' linux/amd64"; exit 0; fi\n'
+        'if [ "$1" = "build" ]; then\n'
+        '  while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then shift; : > "$1"; chmod +x "$1"; fi; shift; done\n'
         f"  echo build >> {calls}\n"
         "  exit 0\n"
         "fi\n"

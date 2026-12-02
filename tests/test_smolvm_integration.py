@@ -194,11 +194,16 @@ def test_fuse_transport_roundtrip(project_image, machine_name, tmp_path, monkeyp
         assert outcome == flexmounts.APPLIED
         assert flexfuse.agent_alive(machine_name) is True
         link = f"{flexmounts.MOUNTS_BASE}/rw/{entry['name']}"
-        assert "rw-marker" in smolvm.exec_capture(machine_name, ["cat", f"{link}/hello.txt"])
+        assert "rw-marker" in smolvm.exec_capture(
+            machine_name, ["cat", f"{link}/hello.txt"]
+        )
         # writes propagate back to the host through the rw export
-        assert smolvm.exec_check(
-            machine_name, ["sh", "-c", f"echo from-guest > {link}/new.txt"]
-        ) is True
+        assert (
+            smolvm.exec_check(
+                machine_name, ["sh", "-c", f"echo from-guest > {link}/new.txt"]
+            )
+            is True
+        )
         assert (src / "new.txt").read_text() == "from-guest\n"
 
         # read-only export rejects writes at the agent (EROFS), not just the client
@@ -209,9 +214,12 @@ def test_fuse_transport_roundtrip(project_image, machine_name, tmp_path, monkeyp
         assert "readonly-marker" in smolvm.exec_capture(
             machine_name, ["cat", f"{ro_link}/secret.txt"]
         )
-        assert smolvm.exec_check(
-            machine_name, ["sh", "-c", f"echo nope > {ro_link}/w.txt"]
-        ) is False
+        assert (
+            smolvm.exec_check(
+                machine_name, ["sh", "-c", f"echo nope > {ro_link}/w.txt"]
+            )
+            is False
+        )
 
         # single-file export (the native transport cannot do this)
         file_entry, _ = flexmounts.add_mount(machine_name, str(single), via="fuse")
@@ -222,7 +230,9 @@ def test_fuse_transport_roundtrip(project_image, machine_name, tmp_path, monkeyp
         flexmounts.remove_mount(machine_name, file_entry["name"])
         assert smolvm.exec_capture(machine_name, ["test", "-e", file_link]) is None
         # the surviving exports are still served through the one fuse mount
-        assert "rw-marker" in smolvm.exec_capture(machine_name, ["cat", f"{link}/hello.txt"])
+        assert "rw-marker" in smolvm.exec_capture(
+            machine_name, ["cat", f"{link}/hello.txt"]
+        )
     finally:
         flexfuse.stop_agent(machine_name)
         shutil.rmtree(data_home, ignore_errors=True)

@@ -406,11 +406,7 @@ def list_mounts(container):
     running = rt.container_running(container)
     native_entries = [e for e in entries if e.get("via", NATIVE) == NATIVE]
     fuse_entries = [e for e in entries if e.get("via", NATIVE) == FUSE]
-    live = (
-        rt.flex_mount_list(container, native_entries)
-        if running
-        else {}
-    )
+    live = rt.flex_mount_list(container, native_entries) if running else {}
     fuse_live = (
         {
             entry_target(e["name"], e["read_only"]): _flexfuse().mount_active(

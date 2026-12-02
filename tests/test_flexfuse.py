@@ -154,7 +154,9 @@ def test_reapply_warns_when_stopped(flex_home, fake_backend):
     assert seen and "not running" in seen[0]
 
 
-def test_reapply_establishes_mount_and_links(flex_home, fake_backend, built, monkeypatch):
+def test_reapply_establishes_mount_and_links(
+    flex_home, fake_backend, built, monkeypatch
+):
     class FakePopen:
         pid = 1
 
